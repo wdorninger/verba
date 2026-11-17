@@ -75,9 +75,31 @@ struct SettingsDialog {
     /// A voice's "Forget" was clicked once (its id); the second click confirms.
     confirm_voice: Option<String>,
     tab: usize,
+    /// Audio tab: a recording to transcribe again, and with what.
+    retx_file: Option<PathBuf>,
+    retx_model: String,
+    retx_backend: String,
+    retx_language: String,
 }
 
-const SETTINGS_TABS: [&str; 5] = ["Claude", "Transcription", "Voices", "Screenshots", "Appearance"];
+impl SettingsDialog {
+    fn new(values: BTreeMap<String, Value>) -> SettingsDialog {
+        let get = |k: &str| values.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        SettingsDialog {
+            retx_file: None,
+            retx_model: get("whisper.model"),
+            retx_backend: get("whisper.backend"),
+            retx_language: get("whisper.language"),
+            original: values.clone(),
+            values,
+            confirm_forget: false,
+            confirm_voice: None,
+            tab: 0,
+        }
+    }
+}
+
+const SETTINGS_TABS: [&str; 6] = ["Claude", "Transcription", "Audio", "Voices", "Screenshots", "Appearance"];
 const LABEL_W: f32 = 170.0;
 
 pub struct LiveApp {
@@ -106,6 +128,12 @@ pub struct LiveApp {
     summaries: Vec<Summary>,
     next_summary: u64,
     quitting: bool,
+    /// Session name field (appended to the transcript folder name).
+    session: String,
+    session_editing: bool,
+    focus_session: bool,
+    /// The last final transcript made in this session (menu: Open final transcript).
+    last_final: Option<PathBuf>,
 }
 
 /// Case-insensitive matches as byte ranges.
@@ -212,6 +240,10 @@ impl LiveApp {
             summaries: Vec::new(),
             next_summary: 1,
             quitting: false,
+            session: String::new(),
+            session_editing: false,
+            focus_session: true,
+            last_final: None,
         };
         app.apply_theme(&cc.egui_ctx);
         if on_top {
@@ -287,6 +319,8 @@ impl LiveApp {
                     }
                 }
                 UiEvent::AnswerSkipped(qid) => self.cards.retain(|c| c.qid != qid),
+                UiEvent::SpeakersMerged { from_id, into_id, name } => self.relabel(&from_id, &into_id, name),
+                UiEvent::FinalReady(path) => self.last_final = Some(path),
             }
         }
     }
@@ -427,6 +461,20 @@ impl LiveApp {
                         self.core.open_folder();
                     }
                     ui.separator();
+                    let recording = self.core.current_recording();
+                    let can = recording.is_some() && !self.core.finalizing();
+                    let r = ui.add_enabled(can, egui::Button::new("Make final transcript"));
+                    if r.on_disabled_hover_text("Needs Settings → Audio → Save audio (and no final transcript running)").clicked() {
+                        if let Some(audio) = recording {
+                            self.core.make_final(audio);
+                        }
+                    }
+                    if let Some(f) = self.last_final.clone() {
+                        if ui.button("Open final transcript").clicked() {
+                            crate::shell_open(&f);
+                        }
+                    }
+                    ui.separator();
                     if ui.button("Copy all").clicked() {
                         self.copy_all(ui.ctx());
                     }
@@ -436,10 +484,9 @@ impl LiveApp {
                 });
                 if ui.button(theme::icon(theme::ICON_SETTINGS, "⚙")).on_hover_text("Settings").clicked() {
                     let values: BTreeMap<String, Value> = self.core.get_settings().into_iter().collect();
-                    self.settings = Some(SettingsDialog { original: values.clone(), values, confirm_forget: false, confirm_voice: None, tab: 0 });
+                    self.settings = Some(SettingsDialog::new(values));
                 }
-                let paused = self.core.manual_pause.load(Ordering::Relaxed);
-                if accent_button(ui, if paused { "Resume" } else { "Pause" }, p, state != State::Loading).clicked() {
+                if accent_button(ui, self.core.pause_label(), p, state != State::Loading).clicked() {
                     self.core.toggle_pause();
                 }
             });
@@ -503,6 +550,8 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             if mode != calls_only {
                 self.core.set_calls_only(mode);
             }
+            ui.add_space(8.0);
+            self.session_field(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("A+").clicked() {
                     self.zoom(1.0);
@@ -528,6 +577,33 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                 }
             });
         });
+    }
+
+    /// Session name: applied with Enter or when the field loses focus; otherwise it follows the transcript
+    /// (cleared when a new transcript starts).
+    fn session_field(&mut self, ui: &mut egui::Ui) {
+        if !self.session_editing {
+            let tag = self.core.writer.tag();
+            if tag != self.session {
+                self.session = tag;
+            }
+        }
+        let resp = ui.add(egui::TextEdit::singleline(&mut self.session).hint_text("Session name").desired_width(150.0));
+        let resp = resp.on_hover_text("Added to the transcript folder name, e.g. 2026-11-13_09-17-48_HSBC. Press Enter to apply.");
+        if self.focus_session {
+            resp.request_focus();
+            self.focus_session = false;
+        }
+        if resp.gained_focus() || resp.changed() {
+            self.session_editing = true;
+        }
+        if resp.lost_focus() {
+            self.session_editing = false;
+            if self.session.trim() != self.core.writer.tag() {
+                self.core.set_session_name(self.session.trim());
+            }
+            self.session = self.core.writer.tag();
+        }
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -776,19 +852,23 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             return;
         }
         let Some((_, surviving, final_name)) = self.core.rename_speaker(speaker_id, name) else { return };
+        self.relabel(speaker_id, &surviving, final_name);
+    }
+
+    /// Shows the survivor's name (and colour) on every line of `old_id`, after a rename or a merge.
+    fn relabel(&mut self, old_id: &str, surviving: &str, final_name: String) {
         let survivor_color = {
             let count = self.speakers.keys().filter(|k| !FIXED_IDS.contains(&k.as_str())).count();
-            let s = self.speakers.entry(surviving.clone()).or_insert(SpeakerUi { name: final_name.clone(), color_index: count });
+            let s = self.speakers.entry(surviving.to_string()).or_insert(SpeakerUi { name: final_name.clone(), color_index: count });
             s.name = final_name.clone();
             s.color_index
         };
-        let old_id = speaker_id;
-        if surviving != speaker_id {
+        if surviving != old_id {
             // Merged: earlier lines of this voice now belong to the survivor.
             for e in &mut self.entries {
                 if let Entry::Line { speaker_id, .. } = e {
                     if speaker_id.as_str() == old_id {
-                        *speaker_id = surviving.clone();
+                        *speaker_id = surviving.to_string();
                     }
                 }
             }
@@ -802,6 +882,11 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
 
     fn settings_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         let voices = self.core.speakers.as_ref().map(|s| s.list());
+        let busy = self.core.retranscribing();
+        let finalizing = self.core.finalizing();
+        let mut make_final: Option<PathBuf> = None;
+        let transcripts = self.core.writer.directory().clone();
+        let mut retranscribe: Option<crate::retranscribe::Job> = None;
         let Some(d) = &mut self.settings else { return };
         let mut close = false;
         let mut save = false;
@@ -879,6 +964,14 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                         let langs: Vec<(&str, &str)> = LANGUAGES.iter().map(|(n, c)| (*c, *n)).collect();
                         choice(ui, v, "whisper.language", "Language", &langs);
                         ui.horizontal(|ui| {
+                            label(ui, "Vocabulary");
+                            let mut text = v.get("whisper.vocabulary").and_then(Value::as_str).unwrap_or("").to_string();
+                            let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("names, terms, …").desired_width(180.0));
+                            if r.on_hover_text("Comma-separated names and terms (people, products, abbreviations). Whisper spells them like this instead of guessing.").changed() {
+                                v.insert("whisper.vocabulary".into(), Value::String(text));
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             label(ui, "Record");
                             let mut calls = v.get("capture.calls_only").and_then(Value::as_bool).unwrap_or(true);
                             egui::ComboBox::from_id_salt("rec").selected_text(if calls { RECORD_CALLS } else { RECORD_ALL }).width(180.0).show_ui(ui, |ui| {
@@ -905,7 +998,69 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                             hint(ui, "model and engine change after a restart");
                         });
                     }
-                    2 => match &voices {
+                    2 => {
+                        toggle(ui, v, "recording.save_audio", "Save audio as MP3 in the transcript folder");
+                        hint(ui, "Left channel = your microphone, right = the speakers. Nothing is saved while paused.");
+                        toggle(ui, v, "final.auto", "Final transcript after each recording");
+                        let fm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
+                        choice(ui, v, "final.model", "Final transcript model", &fm);
+                        hint(ui, "A bigger model and voices decided over the whole call: <transcript>_final.txt. Waits while a call is talking.");
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Transcribe a recording again").strong());
+                        hint(ui, "To compare models and engines: the text is saved next to the recording and opened.");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            label(ui, "Recording");
+                            if ui.button("Choose file…").clicked() {
+                                let start = d.retx_file.as_ref().and_then(|f| f.parent().map(PathBuf::from)).unwrap_or_else(|| transcripts.clone());
+                                if let Some(f) = rfd::FileDialog::new().add_filter("Audio", &["mp3", "wav"]).set_directory(start).pick_file() {
+                                    d.retx_file = Some(f);
+                                }
+                            }
+                        });
+                        if let Some(f) = &d.retx_file {
+                            ui.horizontal(|ui| {
+                                ui.add_space(LABEL_W + 8.0);
+                                ui.add(Label::new(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).size(12.0)).truncate())
+                                    .on_hover_text(f.display().to_string());
+                            });
+                        }
+                        let combo = |ui: &mut egui::Ui, id: &str, text: &str, value: &mut String, options: &[(&str, &str)]| {
+                            ui.horizontal(|ui| {
+                                label(ui, text);
+                                let shown = options.iter().find(|(val, _)| *val == value.as_str()).map_or(value.clone(), |(_, l)| l.to_string());
+                                egui::ComboBox::from_id_salt(id).selected_text(shown).width(180.0).show_ui(ui, |ui| {
+                                    for (val, l) in options {
+                                        ui.selectable_value(value, val.to_string(), *l);
+                                    }
+                                });
+                            });
+                        };
+                        let wm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
+                        let langs: Vec<(&str, &str)> = LANGUAGES.iter().map(|(n, c)| (*c, *n)).collect();
+                        combo(ui, "retx_model", "Whisper model", &mut d.retx_model, &wm);
+                        combo(ui, "retx_backend", "Run on", &mut d.retx_backend, &[("gpu", "Intel GPU (OpenVINO)"), ("cpu", "CPU (whisper.cpp)")]);
+                        combo(ui, "retx_lang", "Language", &mut d.retx_language, &langs);
+                        ui.horizontal(|ui| {
+                            ui.add_space(LABEL_W + 8.0);
+                            let r = accent_button(ui, if busy { "Transcribing…" } else { "Transcribe" }, p, d.retx_file.is_some() && !busy);
+                            let is_mp3 = d.retx_file.as_ref().is_some_and(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3")));
+                            let f = ui.add_enabled(is_mp3 && !finalizing, egui::Button::new(if finalizing { "Final transcript…" } else { "Final transcript" }));
+                            if f.on_hover_text("Bigger model plus voices over the whole call, using the transcript next to the recording for names.").clicked() {
+                                make_final = d.retx_file.clone();
+                            }
+                            if r.on_hover_text("Runs in the background; progress is shown in the status line.").clicked() {
+                                retranscribe = d.retx_file.clone().map(|file| crate::retranscribe::Job {
+                                    file,
+                                    model: d.retx_model.clone(),
+                                    backend: d.retx_backend.clone(),
+                                    language: d.retx_language.clone(),
+                                    vocabulary: v.get("whisper.vocabulary").and_then(Value::as_str).unwrap_or("").to_string(),
+                                });
+                            }
+                        });
+                    }
+                    3 => match &voices {
                         None => hint(ui, "Voice recognition is off ([speakers] enabled = false in config.toml)."),
                         Some(voices) => {
                             ui.horizontal(|ui| {
@@ -958,7 +1113,7 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                             }
                         }
                     },
-                    3 => {
+                    4 => {
                         let screens = crate::screenshots::monitor_choices();
                         let screens: Vec<(&str, &str)> = screens.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
                         if let Some(Value::Integer(n)) = v.get("screenshots.monitor").cloned() {
@@ -993,6 +1148,12 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
         });
         if forget_all {
             self.core.clear_speakers();
+        }
+        if let Some(job) = retranscribe {
+            self.core.retranscribe(job);
+        }
+        if let Some(audio) = make_final {
+            self.core.make_final(audio);
         }
         if let Some(id) = forget_one {
             self.core.forget_speaker(&id);

@@ -3,12 +3,12 @@
 [README](../README.md) · [Getting started](getting-started.md) · [Usage](usage.md) · **Configuration** ·
 [Summaries and answers](summaries.md) · [Privacy](privacy.md) · [Development](development.md)
 
-Most settings can be changed in the Settings dialog, which has the tabs *Claude*, *Transcription*, *Voices*,
-*Screenshots* and *Appearance*. All settings are stored in `config.toml` next to the executable. The file is
+Most settings can be changed in the Settings dialog, which has the tabs *Claude*, *Transcription*, *Audio*,
+*Voices*, *Screenshots* and *Appearance*. All settings are stored in `config.toml` next to the executable. The file is
 created with comments on first start, and changes made in the dialog are written back without removing them.
 
-Some settings always start with a fixed value, regardless of the file: the Claude switch is off and the record
-mode is *All audio*.
+Some settings always start with a fixed value, regardless of the file: the Claude switch is off, the record
+mode is *All audio*, and recording waits for *Start*.
 
 ## Speech recognition engines
 
@@ -35,6 +35,8 @@ cannot start, the badge in the window says *fallback* and shows the reason.
 | `beam_size` | `1` | `1` is fastest (greedy); `5` is slightly more accurate |
 | `cpu_threads` | `0` | `0` chooses automatically |
 | `catchup_seconds` | `30` | CPU only: backlog after which the faster `base` model is used temporarily |
+| `vocabulary` | `""` | Comma-separated names and terms (people, products, abbreviations) that Whisper should spell this way. Also in Settings → *Transcription*. |
+| `use_previous_text` | `true` | Give Whisper the end of what was just said on the same side as context, so sentences cut by a pause continue sensibly |
 
 ### `[capture]`
 
@@ -56,9 +58,26 @@ Controls how audio is cut into chunks for recognition.
 |---|---|---|
 | `silence_seconds` | `0.8` | Pause length that ends a chunk. Lower is faster but cuts more sentences. |
 | `max_chunk_seconds` | `15.0` | Maximum chunk length during continuous speech |
+| `min_chunk_seconds` | `4.0` | A chunk with less speech than this is only cut at a pause of 1.5 s, so short replies stay whole sentences. `0` = off |
 | `min_speech_seconds` | `0.4` | Shorter sounds are ignored |
 | `min_rms` | `0.005` | Minimum loudness counted as speech |
 | `noise_ratio` | `3.0` | How much louder than the background noise speech must be |
+
+### `[recording]`
+
+| Key | Default | Description |
+|---|---|---|
+| `save_audio` | `false` | Also save the audio as `<transcript>.mp3` in the transcript folder (left = mic, right = speakers) |
+| `bitrate_kbps` | `48` | MP3 bitrate, 16–160; 48 kbps is about 21 MB per hour |
+
+### `[final]`
+
+| Key | Default | Description |
+|---|---|---|
+| `auto` | `true` | With *Save audio*: make `<transcript>_final.txt` after each recording |
+| `model` | `"large-v3-turbo"` | Whisper model for the final transcript |
+| `backend` | `"gpu"` | `"gpu"` or `"cpu"` |
+| `cluster_threshold` | `0.5` | Voice clustering over the whole call: larger means fewer speakers |
 
 ### `[output]`
 
@@ -66,6 +85,7 @@ Controls how audio is cut into chunks for recognition.
 |---|---|---|
 | `directory` | `"transcripts"` | Where transcript folders are created |
 | `echo_dedupe` | `true` | Drop microphone lines that are only the speaker output echoing into the microphone |
+| `mic_leak_ratio` | `0.3` | While the call is talking, skip microphone audio quieter than this share of your usual speaking level (headset leakage and noise, which Whisper turns into invented sentences). `0` = off |
 
 ### `[speakers]`
 
@@ -74,7 +94,8 @@ Controls how audio is cut into chunks for recognition.
 | `enabled` | `true` | Tell voices apart |
 | `sources` | `["them", "me"]` | `"them"` = call participants, `"me"` = people in the room on your microphone |
 | `threshold` | `0.75` | Higher is stricter: one person may be split in two (fix by giving both the same name). Lower may merge different people, which cannot be undone. |
-| `min_seconds` | `1.5` | Shorter sentences never create a new speaker |
+| `min_seconds` | `1.5` | Shorter sentences never create a new speaker; consecutive short sentences are recognised together |
+| `model` | `"wespeaker_en_voxceleb_resnet34_LM.onnx"` | Voice model from the sherpa-onnx `speaker-recongition-models` release (e.g. `nemo_en_titanet_large.onnx`). Changing it sets the named voices aside (`speakers.<model>.json`) until you switch back. |
 
 ### `[summary]` and `[answers]`
 

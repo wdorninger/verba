@@ -53,10 +53,14 @@ live window.
 A transcript folder looks like this:
 
 ```
-transcripts\2026-10-17_14-00-05_Teams\
-    2026-10-17_14-00-05_Teams.txt            transcript
-    2026-10-17_14-00-05_Teams_summary.md     summary, if requested
-    2026-10-17_14-00-05_Teams_answers.md     answered questions, if any
+transcripts\2026-10-17_14-00-05_Teams_HSBC\       _Teams = call app, _HSBC = session name (if set)
+    2026-10-17_14-00-05_Teams_HSBC.txt                 transcript
+    2026-10-17_14-00-05_Teams_HSBC.mp3                 audio, if "Save audio" is on
+    2026-10-17_14-00-05_Teams_HSBC_summary.md          summary, if requested
+    2026-10-17_14-00-05_Teams_HSBC_answers.md          answered questions, if any
+    2026-10-17_14-00-05_Teams_HSBC.timeline            clock times of the audio (for the final transcript)
+    2026-10-17_14-00-05_Teams_HSBC_final.txt           final transcript (bigger model, voices over the whole call)
+    2026-10-17_14-00-05_Teams_HSBC_medium-gpu.txt      a re-transcription, if made
     screenshot_14-03-40.png
 ```
 
@@ -73,8 +77,9 @@ Transcript lines are plain text:
 | Option | Purpose |
 |---|---|
 | `verba.exe --console` | Show the log in a console window while the app runs |
-| `verba.exe --transcribe file.wav` | Transcribe a 16 kHz mono WAV file and print the result and timings. Useful to check an installation without a call. |
-| `verba.exe --feed a.wav b.wav ...` | Play 16 kHz mono WAV files through the full pipeline as speaker audio, to try the window, speaker recognition and summaries without a call |
+| `verba.exe --transcribe file.mp3 [--model small] [--backend gpu\|cpu] [--language en]` | Transcribe an MP3 or WAV file (as Settings → Audio does), save `<file>_<model>-<engine>.txt` next to it and print it with timings. Model, engine and language default to `config.toml`. Also useful to check an installation without a call. |
+| `verba.exe --final file.mp3 [--model large-v3-turbo] [--backend gpu]` | Make the final transcript of a recording (bigger model, voices over the whole call) and print it |
+| `verba.exe --feed a.wav b.wav ...` | Play audio files (WAV or MP3, mixed to mono) through the full pipeline as speaker audio, to try the window, speaker recognition and summaries without a call |
 
 Only one instance runs at a time; starting a second one exits immediately.
 

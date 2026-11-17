@@ -8,6 +8,7 @@ transcripts/
 logs/
 speakers.json
 speakers.tmp
+speakers.*.json
 /config.toml
 
 # Local notes for the coding assistant

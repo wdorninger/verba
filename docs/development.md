@@ -39,8 +39,8 @@ folder and the documentation to `dist\verba\`, and creates `dist\verba-<version>
 
 ## Testing without a call
 
-- `verba.exe --transcribe file.wav` runs the engine and speaker recognition on one 16 kHz mono WAV and prints
-  timings.
+- `verba.exe --transcribe file.mp3|wav [--model M] [--backend gpu|cpu]` transcribes a recording with the given
+  engine, writes `<file>_<model>-<engine>.txt` and prints it with timings.
 - `verba.exe --feed a.wav b.wav ...` sends WAV files through the full pipeline as speaker audio.
 - `docs\make-demo-audio.ps1` generates a synthetic meeting with text-to-speech voices. It was used for the
   screenshots in the README and works with `--feed`.
@@ -68,7 +68,10 @@ Open the project folder; RustRover detects the Cargo project. Shared run configu
 | `capture.rs` | WASAPI microphone and loopback capture (cpal), device changes, stall recovery |
 | `segmenter.rs` | Energy-based voice activity detection that cuts speech into chunks |
 | `engine.rs`, `openvino.rs`, `whisper.rs` | Whisper on the GPU (OpenVINO GenAI) and CPU (whisper.cpp) |
-| `transcriber.rs` | Chunk to text to speaker turns to transcript file |
+| `transcriber.rs` | Chunk to text to speaker turns to transcript file; transcript folders and session names |
+| `recorder.rs` | Optional MP3 of the call (LAME): mic and speakers aligned by wall clock into stereo |
+| `finalpass.rs` | Final transcript after a call: bigger model plus sherpa-onnx speaker diarization over the whole recording |
+| `retranscribe.rs` | Decoding recordings (symphonia) and transcribing them again with a chosen model/engine |
 | `speakers.rs` | Voiceprints (sherpa-onnx), naming, merging, `speakers.json` |
 | `callwatch.rs` | Call detection from Windows microphone usage |
 | `claude.rs`, `answers.rs` | Summaries and live answers through the Claude Code CLI |

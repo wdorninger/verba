@@ -6,6 +6,8 @@ redetect_every = 1   # auto-detect: detect language every N chunks (1 = every ch
 beam_size = 1        # 1 = fastest (greedy); 5 = slightly more accurate
 cpu_threads = 0      # 0 = automatic
 catchup_seconds = 30 # cpu only: if this far behind, use the fast "base" model until caught up
+vocabulary = ""      # comma-separated names and terms Whisper should spell like this, e.g. "Hanna Meier, Kubernetes, SLA"
+use_previous_text = true  # give Whisper the end of the previous sentence as context (fewer cut-off fragments)
 
 [capture]
 mic = true           # [Me]
@@ -16,13 +18,27 @@ auto_stop_minutes = 1  # pause recording after this many minutes without speech 
 [segmenter]
 silence_seconds = 0.8     # pause length that ends a chunk (lower = faster, but more mid-sentence cuts)
 max_chunk_seconds = 15.0  # hard cut for continuous speech
+min_chunk_seconds = 4.0   # a chunk with less speech is only cut at a pause of 1.5 s (fewer fragments; 0 = off)
 min_speech_seconds = 0.4  # ignore shorter blips
 min_rms = 0.005           # absolute loudness floor for "speech"
 noise_ratio = 3.0         # speech must be this much louder than learned background noise
 
+[recording]
+save_audio = false   # also save the audio as <transcript>.mp3 in the transcript folder (Settings → Audio)
+bitrate_kbps = 48    # 16 kHz stereo: left = mic (Me), right = speakers (Them); 48 kbps ≈ 21 MB per hour
+
+[final]
+auto = true          # with "Save audio": after a recording ends, make <transcript>_final.txt with a bigger model and
+                     # voices decided over the whole call (waits while a live call is talking)
+model = "large-v3-turbo"  # Whisper model for the final transcript (first use downloads it, ~1.6 GB)
+backend = "gpu"
+cluster_threshold = 0.5   # voice clustering over the whole call: larger = fewer speakers
+
 [output]
 directory = "transcripts"
 echo_dedupe = true   # drop [Me] lines that are just the speakers echoing into the mic
+mic_leak_ratio = 0.3 # skip mic chunks while the call is talking when quieter than this share of your usual
+                     # speaking level (headset leakage and noise Whisper turns into invented text); 0 = off
 
 [speakers]
 enabled = true            # tell voices apart; click a name in the live window to rename
@@ -30,6 +46,8 @@ sources = ["them", "me"]  # "them" = call participants, "me" = people in the roo
 threshold = 0.75     # higher = stricter (one person may split in two -> fix by giving both the same name),
                      # lower = different people may be merged (can't be undone)
 min_seconds = 1.5    # shorter sentences never create a new speaker
+model = "wespeaker_en_voxceleb_resnet34_LM.onnx"  # voice model (sherpa-onnx "speaker-recongition-models" release);
+                     # changing it sets named voices aside until switched back
 
 [summary]
 enabled = false          # always off at startup; switch Claude on in the window for the session (summaries + answers via the Claude Code CLI)

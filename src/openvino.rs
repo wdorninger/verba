@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library};
 
-use crate::whisper::Part;
+use crate::whisper::{Part, Prompt};
 
 type Status = i32; // ov_status_e, 0 = OK
 type Ptr = *mut c_void;
@@ -24,6 +24,8 @@ struct Api {
     config_set_language: unsafe extern "C" fn(Ptr, *const c_char) -> Status,
     config_set_task: unsafe extern "C" fn(Ptr, *const c_char) -> Status,
     config_set_return_timestamps: unsafe extern "C" fn(Ptr, bool) -> Status,
+    config_set_initial_prompt: unsafe extern "C" fn(Ptr, *const c_char) -> Status,
+    config_set_hotwords: unsafe extern "C" fn(Ptr, *const c_char) -> Status,
     results_free: unsafe extern "C" fn(Ptr),
     results_texts_count: unsafe extern "C" fn(Ptr, *mut usize) -> Status,
     results_text_at: unsafe extern "C" fn(Ptr, usize, *mut c_char, *mut usize) -> Status,
@@ -73,6 +75,8 @@ impl Api {
                 config_set_language: f!("ov_genai_whisper_generation_config_set_language"),
                 config_set_task: f!("ov_genai_whisper_generation_config_set_task"),
                 config_set_return_timestamps: f!("ov_genai_whisper_generation_config_set_return_timestamps"),
+                config_set_initial_prompt: f!("ov_genai_whisper_generation_config_set_initial_prompt"),
+                config_set_hotwords: f!("ov_genai_whisper_generation_config_set_hotwords"),
                 results_free: f!("ov_genai_whisper_decoded_results_free"),
                 results_texts_count: f!("ov_genai_whisper_decoded_results_get_texts_count"),
                 results_text_at: f!("ov_genai_whisper_decoded_results_get_text_at"),
@@ -143,6 +147,9 @@ pub struct OpenVinoWhisper {
     api: Api,
     pipeline: Ptr,
 }
+// No token limit here: OpenVINO GenAI 2026.4 ignored max_new_tokens and max_length from the C API (set on
+// the config from ..._get_generation_config, or in a JSON for ..._create_from_json; tested 2026-11-17), so
+// repetition loops are cut afterwards (transcriber::clean_parts).
 
 // The pipeline is only ever used from the transcriber thread.
 unsafe impl Send for OpenVinoWhisper {}
@@ -168,12 +175,14 @@ impl OpenVinoWhisper {
         Ok(OpenVinoWhisper { api, pipeline })
     }
 
-    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>) -> Result<Vec<Part>> {
+    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &Prompt) -> Result<Vec<Part>> {
         let a = &self.api;
         let mut config: Ptr = std::ptr::null_mut();
         check(unsafe { (a.config_create)(&mut config) }, "config")?;
         let task = CString::new("transcribe")?;
         let lang = language.map(|l| CString::new(format!("<|{l}|>"))).transpose()?;
+        let text = |s: &str| (!s.trim().is_empty()).then(|| CString::new(s.trim().replace('\0', ""))).transpose();
+        let (hotwords, previous) = (text(&prompt.vocabulary)?, text(&prompt.previous)?);
         let result = unsafe {
             check((a.config_set_task)(config, task.as_ptr()), "task")
                 .and_then(|_| check((a.config_set_return_timestamps)(config, true), "timestamps"))
@@ -181,6 +190,15 @@ impl OpenVinoWhisper {
                     Some(l) => check((a.config_set_language)(config, l.as_ptr()), "language"),
                     None => Ok(()),
                 })
+                .and_then(|_| match &hotwords {
+                    Some(h) => check((a.config_set_hotwords)(config, h.as_ptr()), "hotwords"),
+                    None => Ok(()),
+                })
+                .and_then(|_| match &previous {
+                    Some(p) => check((a.config_set_initial_prompt)(config, p.as_ptr()), "initial prompt"),
+                    None => Ok(()),
+                })
+
                 .and_then(|_| {
                     let mut results: Ptr = std::ptr::null_mut();
                     check((a.pipeline_generate)(self.pipeline, audio.as_ptr(), audio.len(), config, &mut results), "generate")?;
@@ -231,5 +249,28 @@ impl OpenVinoWhisper {
 impl Drop for OpenVinoWhisper {
     fn drop(&mut self) {
         unsafe { (self.api.pipeline_free)(self.pipeline) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Needs the GPU, the OpenVINO DLLs (`TRANSCRIBE_OPENVINO_DIR`) and the demo clip with "blue green
+    /// deployment" (`docs\make-demo-audio.ps1`, 02.wav):
+    /// `$env:VERBA_TEST_WAV = "...\02.wav"; cargo test --release -- --ignored vocabulary --nocapture`
+    #[test]
+    #[ignore]
+    fn vocabulary_and_previous_text_reach_whisper() {
+        use crate::whisper::Prompt;
+        let wav = std::env::var("VERBA_TEST_WAV").expect("VERBA_TEST_WAV");
+        let audio = &crate::retranscribe::decode(std::path::Path::new(&wav)).unwrap()[0];
+        let mut w = super::OpenVinoWhisper::load("small", "GPU").unwrap();
+        let text = |w: &mut super::OpenVinoWhisper, p: &Prompt| {
+            w.transcribe(audio, Some("en"), p).unwrap().iter().map(|p| p.2.clone()).collect::<Vec<_>>().join(" ")
+        };
+        let plain = text(&mut w, &Prompt::default());
+        let vocab = text(&mut w, &Prompt { vocabulary: "BlueGreen".into(), previous: String::new() });
+        let prev = text(&mut w, &Prompt { vocabulary: String::new(), previous: "We compare BlueGreen with rolling releases.".into() });
+        println!("plain: {plain}\nvocabulary: {vocab}\nprevious: {prev}");
+        assert!(vocab.contains("BlueGreen") || prev.contains("BlueGreen"), "prompts have no effect");
     }
 }

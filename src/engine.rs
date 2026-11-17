@@ -5,7 +5,7 @@ use anyhow::Result;
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
 
 use crate::openvino::OpenVinoWhisper;
-use crate::whisper::{Part, VAD_MODEL, VAD_URL, Whisper};
+use crate::whisper::{Part, Prompt, VAD_MODEL, VAD_URL, Whisper};
 
 /// Models whisper.cpp publishes an 8-bit quantized version of.
 const QUANTIZABLE: &[&str] = &["tiny", "base", "small", "medium", "large-v3-turbo"];
@@ -22,7 +22,9 @@ pub struct EngineInfo {
 }
 
 pub enum Engine {
-    Gpu { ov: OpenVinoWhisper, vad: Option<WhisperVadContext> },
+    /// `prompts`: false once the model turned out to return nothing when given a prompt (OpenVINO GenAI
+    /// 2026.4 with large-v3-turbo: hotwords or initial prompt give empty text; `small` is fine).
+    Gpu { ov: OpenVinoWhisper, vad: Option<WhisperVadContext>, prompts: bool },
     Cpu(Whisper),
 }
 
@@ -51,7 +53,7 @@ impl Engine {
                         detail: format!("Whisper '{model}' on the Intel {} via OpenVINO GenAI", backend.to_uppercase()),
                         fallback: None,
                     };
-                    return Ok((Engine::Gpu { ov, vad }, info));
+                    return Ok((Engine::Gpu { ov, vad, prompts: true }, info));
                 }
                 Err(e) => {
                     log::error!("OpenVINO {backend} backend failed; falling back to CPU: {e:#}");
@@ -85,10 +87,10 @@ impl Engine {
     }
 
     /// Returns sentence segments and, when known, the language.
-    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>) -> Result<(Vec<Part>, Option<String>)> {
+    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &Prompt) -> Result<(Vec<Part>, Option<String>)> {
         match self {
-            Engine::Cpu(w) => w.transcribe(audio, language),
-            Engine::Gpu { ov, vad } => {
+            Engine::Cpu(w) => w.transcribe(audio, language, prompt),
+            Engine::Gpu { ov, vad, prompts } => {
                 // No no-speech score here, so skip chunks Silero finds no speech in (avoids hallucinations).
                 let started = std::time::Instant::now();
                 if let Some(vad) = vad {
@@ -98,7 +100,20 @@ impl Engine {
                 }
                 let vad_time = started.elapsed();
                 // Language detection is nearly free here, so it simply runs every time.
-                let parts = ov.transcribe(audio, language)?;
+                let has_prompt = !prompt.vocabulary.trim().is_empty() || !prompt.previous.trim().is_empty();
+                let none = Prompt::default();
+                let mut parts = ov.transcribe(audio, language, if *prompts { prompt } else { &none })?;
+                // "No text" after cleaning: annotations like "[BLANK_AUDIO]" count as nothing.
+                let nothing = |p: &Vec<Part>| crate::transcriber::clean_parts(p.clone()).0.is_empty();
+                if *prompts && has_prompt && nothing(&parts) {
+                    // Speech (Silero said so) but no text: some models break on prompts. Try once without.
+                    let plain = ov.transcribe(audio, language, &none)?;
+                    if !nothing(&plain) {
+                        log::warn!("This Whisper model returns no text with a prompt on OpenVINO; vocabulary and context are off for it");
+                        *prompts = false;
+                        parts = plain;
+                    }
+                }
                 log::debug!("speech check {:.0} ms, recognition {:.0} ms", vad_time.as_secs_f32() * 1e3, (started.elapsed() - vad_time).as_secs_f32() * 1e3);
                 Ok((parts, None))
             }

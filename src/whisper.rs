@@ -13,6 +13,33 @@ pub const VAD_URL: &str = "https://huggingface.co/ggml-org/whisper-vad/resolve/m
 /// (start_s, end_s, text)
 pub type Part = (f32, f32, String);
 
+/// Context for one chunk: names and terms the user listed, and what was just said on the same source.
+#[derive(Clone, Default, Debug)]
+pub struct Prompt {
+    /// Comma-separated names and terms (Settings → Transcription → Vocabulary).
+    pub vocabulary: String,
+    /// The end of the previous text of this source, so a sentence cut by a pause continues sensibly.
+    pub previous: String,
+}
+
+impl Prompt {
+    /// One prompt text for engines without separate hotwords: the vocabulary first, then the previous text.
+    pub fn combined(&self) -> String {
+        let vocabulary = self.vocabulary.trim().trim_end_matches(['.', ',']);
+        match (vocabulary.is_empty(), self.previous.trim().is_empty()) {
+            (true, _) => self.previous.trim().to_string(),
+            (false, true) => format!("{vocabulary}."),
+            (false, false) => format!("{vocabulary}. {}", self.previous.trim()),
+        }
+    }
+}
+
+/// Most tokens Whisper may produce for a chunk: generous for real speech (~3–4 tokens per second plus
+/// timestamps), but it stops repetition loops ("no, no, no, …") long before the model's limit of 448.
+pub fn max_tokens(seconds: f32) -> usize {
+    (20.0 + 10.0 * seconds.max(0.0)).clamp(32.0, 224.0) as usize
+}
+
 pub struct Whisper {
     ctx: WhisperContext,
     state: WhisperState,
@@ -50,7 +77,7 @@ impl Whisper {
     }
 
     /// Transcribes 16 kHz mono audio. Returns sentence segments and the language that was used or detected.
-    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>) -> Result<(Vec<Part>, Option<String>)> {
+    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &Prompt) -> Result<(Vec<Part>, Option<String>)> {
         let strategy = if self.beam_size > 1 {
             SamplingStrategy::BeamSearch { beam_size: self.beam_size, patience: -1.0 }
         } else {
@@ -59,7 +86,12 @@ impl Whisper {
         let mut params = FullParams::new(strategy);
         params.set_n_threads(self.threads);
         params.set_language(Some(language.unwrap_or("auto")));
-        params.set_no_context(true); // like condition_on_previous_text=False
+        params.set_no_context(true); // no hidden context from the last call; the previous text comes as the prompt
+        let initial = prompt.combined();
+        if !initial.is_empty() {
+            params.set_initial_prompt(&initial);
+        }
+        params.set_max_tokens(max_tokens(audio.len() as f32 / RATE as f32) as i32);
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_special(false);

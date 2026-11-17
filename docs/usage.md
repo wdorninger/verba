@@ -22,19 +22,59 @@ Double-click the icon to open the live window. The tray menu has *Show live wind
 Closing the window hides it to the tray, and a notification says that Verba is still running. Quit from the
 tray menu, or set `[ui] close_to_tray = false` to quit when the window is closed.
 
-**Top row**: status, the engine badge, *Pause/Resume*, Settings and a menu with *Always on top*,
+**Top row**: status, the engine badge, *Start/Pause/Resume*, Settings and a menu with *Always on top*,
 *Open transcript*, *Open folder*, *Copy* and *Clear*.
+
+Verba does **not record at start**: the status says *Ready* until you press **Start**, so you can name the
+session first. The tray menu has the same *Start* item.
 
 The engine badge is green for **GPU · OpenVINO** and orange for **CPU · whisper.cpp**. If the GPU engine could
 not start, the badge says *fallback*; hover over it to see why.
 
-**Second row**: language, record mode, search (Enter jumps to the next match), screenshot, and text size
-(A− / A+ or Ctrl + mouse wheel).
+**Second row**: language, record mode, **session name**, search (Enter jumps to the next match), screenshot,
+and text size (A− / A+ or Ctrl + mouse wheel).
+
+The **session name** is added to the end of the transcript folder name, e.g. `2026-11-13_09-17-48_HSBC`. Press
+Enter (or click elsewhere) to apply it. A name entered before anything was written is used for the next
+transcript (also for a call in *Only calls* mode). If the folder already exists, it and its files are renamed,
+also while recording. A new transcript starts without a name.
 
 **Bottom row**: the **Claude** switch, *Answer questions*, *Summarize*, *New transcript*, *Copy all* and *Clear*.
 *New transcript* starts a new file and folder and clears both the window and the context used for answers.
 
 Light and dark mode follow Windows unless `[ui] theme` is set.
+
+## Saving the audio and transcribing it again
+
+Settings → *Audio* → **Save audio as MP3 in the transcript folder** (off by default) also writes
+`<transcript>.mp3` next to the transcript: 16 kHz stereo, left channel = your microphone, right channel = the
+speakers (mono when only one is recorded), about 21 MB per hour at the default 48 kbps
+(`[recording] bitrate_kbps`). Pauses are not recorded.
+
+**Transcribe a recording again** (same tab) runs a saved MP3 or WAV through a Whisper model and engine of your
+choice, to compare the quality with the live transcript. It runs in the background (progress in the status
+line). The result is saved next to the recording as `<recording>_<model>-<gpu|cpu>.txt` and opened. Each channel
+is transcribed separately (`[Me]` / `[Them]`), long silences are skipped, and the header shows how long it took.
+There is no voice recognition here. The same is available on the command line:
+`verba.exe --transcribe file.mp3 --model medium --backend gpu`.
+
+## Final transcript
+
+With *Save audio* on, Verba makes a **final transcript** after each recording (new transcript, call ended):
+`<transcript>_final.txt` next to the live one, which stays as it was.
+
+- The text comes from a bigger Whisper model (`[final] model`, default `large-v3-turbo` on the GPU; the first use
+  downloads it, about 1.6 GB), with your vocabulary.
+- Voices are decided over the whole call at once (speaker diarization), which is much more stable than live
+  sentence by sentence. Named voices keep their names. Other voices take the name most of their live lines had
+  ("Speaker 3"), else *Voice A*, *B*, ….
+- Times are the same clock times as in the live transcript.
+- It waits while a live call is talking, so the live transcript isn't slowed down. Progress is shown in the
+  status line, and a note appears when it is ready (⋯ menu → *Open final transcript*).
+
+Make one on demand from the ⋯ menu (*Make final transcript*, for the current recording) or in Settings →
+*Audio* (*Final transcript* for a chosen MP3). Switch the automatic run off with *Final transcript after each
+recording* (`[final] auto`). On the command line: `verba.exe --final file.mp3`.
 
 ## Language
 
@@ -68,6 +108,11 @@ Voices are told apart automatically and labelled *Speaker 1*, *Speaker 2* and so
 Named voices are stored in `speakers.json`. The file contains voiceprints of real people; keep it private.
 
 Recognition strictness is set with `[speakers] threshold`; see [Configuration](configuration.md#speakers).
+Voices heard on the microphone and through the speakers are kept apart, so a call participant is never
+labelled with the name of someone in the room (or yours). Sentences that sound only slightly different from a
+known voice stay with that voice instead of starting a new "Speaker N", the person who was just talking keeps
+the turn when it is a close call, and two "Speaker N" that turn out to be the same person are merged
+automatically (earlier lines in the window and the file are relabelled).
 
 ## Screenshots
 
@@ -79,11 +124,22 @@ Recognition strictness is set with `[speakers] threshold`; see [Configuration](c
 Choose the screen (primary, all, or a specific one) in the same tab. Screenshots are saved in the transcript's
 folder as `screenshot_HH-MM-SS.png`, noted in the transcript and shown in the window, where a click opens them.
 
+## Accuracy
+
+- **Vocabulary**: list names and terms that come up in your calls (Settings → *Transcription* →
+  *Vocabulary*, comma-separated). Whisper then spells them that way instead of guessing similar-sounding
+  words.
+- **Context**: the end of what was just said on the same side is passed to Whisper with each new piece of
+  speech (`[whisper] use_previous_text`), which helps with sentences cut by a pause.
+- **Model**: larger models (`medium`, `large-v3-turbo`) are more accurate but slower. Try them on a saved
+  recording first (Settings → *Audio* → *Transcribe a recording again*); the result shows how fast it ran.
+
 ## Filtering
 
 Whisper tends to produce stock phrases on silence, such as `[INAUDIBLE]` or "Thank you for watching". These
-are removed. Lines where the microphone only picked up the speaker output are dropped as well
-(`[output] echo_dedupe`).
+are removed, and repetition loops ("no, no, no, …" many times over) are cut to one occurrence. Lines where the
+microphone only picked up the speaker output are dropped as well (`[output] echo_dedupe`). Quiet microphone
+audio while the call is talking is skipped (`[output] mic_leak_ratio`).
 
 ## Summaries and live answers
 

@@ -11,14 +11,31 @@ use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
 use crate::segmenter::{RATE, Source};
 
-pub const MODEL_NAME: &str = "wespeaker_en_voxceleb_resnet34.onnx";
-const MODEL_URL: &str =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx";
+/// Default voice model: wespeaker ResNet34 fine-tuned with a large margin (same size and speed as the plain
+/// ResNet34, lower error). Others from the same sherpa-onnx release can be set in `[speakers] model`.
+pub const DEFAULT_MODEL: &str = "wespeaker_en_voxceleb_resnet34_LM.onnx";
+const MODEL_BASE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/";
+
+/// The voice model file (downloaded on first use).
+pub fn model_path(model: &str) -> Result<PathBuf> {
+    let model = if model.trim().is_empty() { DEFAULT_MODEL } else { model.trim() };
+    crate::models::ensure(model, &format!("{MODEL_BASE_URL}{model}"))
+}
 const RECENT_SECONDS: f64 = 10.0; // short chunks are attributed to whoever spoke within this window
 const MAX_COUNT: u32 = 50; // caps the centroid weight so a voice can keep adapting
 /// How far below the threshold a named voice may still match (and win over unnamed ones). Different people
 /// can score around 0.7 on call audio, so this stays small.
 const NAMED_MARGIN: f32 = 0.08;
+/// A long sentence this close below the threshold goes to the best voice (without refining it) instead of
+/// starting a new "Speaker N": call audio makes one person score anywhere around the threshold.
+const GREY_ZONE: f32 = 0.05;
+/// Whoever spoke last on the source keeps the turn when within this of the best voice...
+const STICKY_GAP: f32 = 0.04;
+/// ...and no further than this below the threshold.
+const STICKY_FLOOR: f32 = 0.10;
+/// Two unnamed voices are merged when their voiceprints are this much above the threshold alike (named
+/// voices absorb unnamed ones already at the threshold).
+const UNNAMED_MERGE_EXTRA: f32 = 0.03;
 
 fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -38,14 +55,14 @@ fn weighted(a: &[f32], wa: u32, b: &[f32], wb: u32) -> Vec<f32> {
     normalize(a.iter().zip(b).map(|(x, y)| x * wa as f32 + y * wb as f32).collect())
 }
 
-/// Voice embeddings with the wespeaker ResNet34 model, computed by sherpa-onnx.
+/// Voice embeddings (voiceprints) computed by sherpa-onnx.
 pub struct Embedder {
     extractor: SpeakerEmbeddingExtractor,
 }
 
 impl Embedder {
-    pub fn load() -> Result<Embedder> {
-        let path = crate::models::ensure(MODEL_NAME, MODEL_URL)?;
+    pub fn load(model: &str) -> Result<Embedder> {
+        let path = model_path(model)?;
         let config = SpeakerEmbeddingExtractorConfig {
             model: Some(path.to_string_lossy().into_owned()),
             num_threads: 2,
@@ -71,6 +88,9 @@ struct Speaker {
     centroid: Vec<f32>,
     count: u32,
     named: bool,
+    /// Where the voice was first heard. Mic and speaker voices are kept apart, so a call participant is never
+    /// matched to someone on the mic. `None` for voices saved by older versions: they match either source once.
+    source: Option<Source>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +99,17 @@ struct SavedSpeaker {
     name: String,
     count: u32,
     centroid: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+/// Two voices turned out to be one: earlier lines labelled `from_name` now belong to `into_name`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub from_id: String,
+    pub from_name: String,
+    pub into_id: String,
+    pub into_name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,14 +152,21 @@ impl Inner {
         into
     }
 
-    /// The voice a voiceprint belongs to, or None. Named voices win: one that is within `margin` of the
-    /// threshold and nearly as close as the best match is taken, so a renamed person keeps the name even
-    /// when a sentence sounds a little different. An unnamed voice that turns out to sound like a named one
-    /// (their averaged voiceprints match) is merged into it.
-    fn choose(&mut self, emb: &[f32], threshold: f32, margin: f32) -> Option<usize> {
+    /// Picks the voice for a voiceprint from `source`, or None (unclear short audio, or a new voice). Returns
+    /// the index and whether the voiceprint is reliable enough to refine that voice.
+    ///
+    /// In order: a named voice within `margin` of the threshold and nearly as close as the best match wins (a
+    /// renamed person keeps the name when a sentence sounds a little different); the source's last speaker
+    /// keeps the turn when nearly as close as the best; the best voice at or above the threshold; for long
+    /// sentences, the best voice just below it (grey zone, not refined).
+    fn choose(&self, emb: &[f32], source: Source, threshold: f32, margin: f32, long: bool, last: Option<&str>) -> Option<(usize, bool)> {
         let (mut best, mut score) = (None, -1.0f32);
         let (mut named, mut named_score) = (None, -1.0f32);
+        let mut last_match = None;
         for (i, sp) in self.speakers.iter().enumerate() {
+            if sp.source.is_some_and(|s| s != source) {
+                continue;
+            }
             let s = dot(emb, &sp.centroid);
             if s > score {
                 best = Some(i);
@@ -138,37 +176,83 @@ impl Inner {
                 named = Some(i);
                 named_score = s;
             }
+            if last == Some(sp.id.as_str()) {
+                last_match = Some((i, s));
+            }
         }
         if let Some(n) = named {
             if named_score >= threshold - margin && named_score >= score - margin / 2.0 {
-                return Some(n);
+                return Some((n, long));
             }
         }
-        let b = best.filter(|_| score >= threshold)?;
-        if !self.speakers[b].named {
-            let centroid = self.speakers[b].centroid.clone();
-            let closest = self
+        if let Some((l, s)) = last_match {
+            if s >= threshold - STICKY_FLOOR && s >= score - STICKY_GAP {
+                return Some((l, long && s >= threshold));
+            }
+        }
+        let b = best?;
+        if score >= threshold {
+            Some((b, long))
+        } else if long && score >= threshold - GREY_ZONE {
+            Some((b, false))
+        } else {
+            None
+        }
+    }
+
+    /// Merges voice `i` into (or absorbs) another voice of the same source whose averaged voiceprint is alike:
+    /// a named voice survives, else the older one. Returns the surviving index.
+    fn merge_alike(&mut self, mut i: usize, threshold: f32, merges: &mut Vec<Merge>) -> usize {
+        loop {
+            let me = &self.speakers[i];
+            let other = self
                 .speakers
                 .iter()
                 .enumerate()
-                .filter(|(_, sp)| sp.named)
-                .map(|(i, sp)| (i, dot(&centroid, &sp.centroid)))
+                .filter(|(j, sp)| *j != i && sp.source == me.source && !(sp.named && me.named))
+                .map(|(j, sp)| (j, dot(&me.centroid, &sp.centroid), sp.named || me.named))
+                .filter(|(_, s, named)| *s >= if *named { threshold } else { threshold + UNNAMED_MERGE_EXTRA })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((n, s)) = closest.filter(|(_, s)| *s >= threshold) {
-                log::info!("{} sounds like {} ({s:.2}): merged", self.speakers[b].name, self.speakers[n].name);
-                return Some(self.merge(b, n));
-            }
+            let Some((j, s, _)) = other else { return i };
+            let (from, into) = if self.speakers[i].named || (!self.speakers[j].named && i < j) { (j, i) } else { (i, j) };
+            let (from_id, from_name) = (self.speakers[from].id.clone(), self.speakers[from].name.clone());
+            log::info!("{from_name} sounds like {} ({s:.2}): merged", self.speakers[into].name);
+            let into = self.merge(from, into);
+            merges.push(Merge { from_id, from_name, into_id: self.speakers[into].id.clone(), into_name: self.speakers[into].name.clone() });
+            i = into;
         }
-        Some(b)
+    }
+
+    /// Chooses the voice, refines it with a reliable voiceprint, ties an old voice to its source and merges
+    /// voices that turn out to be the same person. None: unclear (short) or a new voice (long).
+    fn assign(&mut self, emb: &[f32], source: Source, base: f32, long: bool, last: Option<&str>, merges: &mut Vec<Merge>) -> Option<usize> {
+        // Short voiceprints are noisier and score lower, so they get a looser bar (but never create a voice).
+        let threshold = if long { base } else { base - 0.15 };
+        let (i, refine) = self.choose(emb, source, threshold, NAMED_MARGIN, long, last)?;
+        self.speakers[i].source.get_or_insert(source);
+        // Compare the averaged voiceprints first, then refine whichever voice survives.
+        let i = self.merge_alike(i, base, merges);
+        if refine {
+            let sp = &mut self.speakers[i];
+            sp.centroid = weighted(&sp.centroid, sp.count, emb, 1);
+            sp.count = (sp.count + 1).min(MAX_COUNT);
+        }
+        Some(i)
     }
 }
 
 pub struct SpeakerRegistry {
     path: PathBuf,
+    /// Voice model file name; voiceprints of different models can't be compared.
+    model: String,
+    /// Shown once in the window (e.g. names set aside after a model change).
+    notice: Mutex<Option<String>>,
     threshold: Mutex<f32>,
     min_samples: usize,
     inner: Mutex<Inner>,
     embedder: Mutex<Option<Embedder>>,
+    /// Automatic merges not yet passed on to the transcript and window.
+    merges: Mutex<Vec<Merge>>,
 }
 
 fn random_id() -> String {
@@ -179,13 +263,17 @@ fn random_id() -> String {
 }
 
 impl SpeakerRegistry {
-    pub fn new(path: PathBuf, threshold: f64, min_seconds: f64) -> SpeakerRegistry {
+    pub fn new(path: PathBuf, model: &str, threshold: f64, min_seconds: f64) -> SpeakerRegistry {
+        let model = if model.trim().is_empty() { DEFAULT_MODEL.to_string() } else { model.trim().to_string() };
         let r = SpeakerRegistry {
             path,
+            model,
+            notice: Mutex::new(None),
             threshold: Mutex::new(threshold as f32),
             min_samples: (min_seconds * RATE as f64) as usize,
             inner: Mutex::new(Inner { speakers: Vec::new(), next_number: 1, last: Vec::new(), merged: HashMap::new() }),
             embedder: Mutex::new(None),
+            merges: Mutex::new(Vec::new()),
         };
         r.load();
         r
@@ -196,7 +284,7 @@ impl SpeakerRegistry {
     }
 
     pub fn load_model(&self) -> Result<()> {
-        let e = Embedder::load()?;
+        let e = Embedder::load(&self.model)?;
         *self.embedder.lock().unwrap() = Some(e);
         log::info!("Speaker model loaded ({} known speakers)", self.inner.lock().unwrap().speakers.len());
         Ok(())
@@ -231,32 +319,36 @@ impl SpeakerRegistry {
         };
         let long_enough = audio.len() >= self.min_samples;
         let base = *self.threshold.lock().unwrap();
-        // Short voiceprints are noisier and score lower, so they get a looser bar (but never create a voice).
-        let threshold = if long_enough { base } else { base - 0.15 };
         let mut inner = self.inner.lock().unwrap();
-        let chosen = emb.as_ref().and_then(|e| inner.choose(e, threshold, NAMED_MARGIN));
+        let last = inner
+            .last
+            .iter()
+            .find(|(s, _, at)| *s == source && at.elapsed().as_secs_f64() < RECENT_SECONDS)
+            .map(|(_, id, _)| id.clone());
+        let mut merges = Vec::new();
+        let chosen = emb.as_ref().and_then(|e| inner.assign(e, source, base, long_enough, last.as_deref(), &mut merges));
+        if !merges.is_empty() {
+            self.merges.lock().unwrap().extend(merges);
+        }
         log::debug!(
             "{:.1}s: voice {:?}",
             audio.len() as f32 / RATE as f32,
             chosen.map(|i| inner.speakers[i].name.clone())
         );
         let index = match chosen {
-            Some(i) => {
-                if long_enough {
-                    // only reliable voiceprints refine the centroid
-                    let sp = &mut inner.speakers[i];
-                    sp.centroid = weighted(&sp.centroid, sp.count, emb.as_ref().unwrap(), 1);
-                    sp.count = (sp.count + 1).min(MAX_COUNT);
-                }
-                i
-            }
+            Some(i) => i,
             None if long_enough => {
                 let emb = emb.unwrap();
-                let score = inner.speakers.iter().map(|s| dot(&emb, &s.centroid)).fold(-1.0f32, f32::max);
+                let score = inner
+                    .speakers
+                    .iter()
+                    .filter(|s| s.source.is_none_or(|x| x == source))
+                    .map(|s| dot(&emb, &s.centroid))
+                    .fold(-1.0f32, f32::max);
                 let name = format!("Speaker {}", inner.next_number);
                 inner.next_number += 1;
                 log::info!("New voice: {name} (best previous match {score:.2})");
-                inner.speakers.push(Speaker { id: random_id(), name, centroid: emb, count: 1, named: false });
+                inner.speakers.push(Speaker { id: random_id(), name, centroid: emb, count: 1, named: false, source: Some(source) });
                 inner.speakers.len() - 1
             }
             None => return Ok(None), // the caller decides from the neighbouring sentences
@@ -265,6 +357,29 @@ impl SpeakerRegistry {
         inner.last.retain(|(s, _, _)| *s != source);
         inner.last.push((source, id.clone(), Instant::now()));
         Ok(Some((id, name)))
+    }
+
+    pub fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().take()
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Named voices as (name, voiceprint, source), for matching the voices of a whole recording afterwards.
+    pub fn named_voiceprints(&self) -> Vec<(String, Vec<f32>, Option<Source>)> {
+        let inner = self.inner.lock().unwrap();
+        inner.speakers.iter().filter(|s| s.named).map(|s| (s.name.clone(), s.centroid.clone(), s.source)).collect()
+    }
+
+    pub fn threshold(&self) -> f32 {
+        *self.threshold.lock().unwrap()
+    }
+
+    /// Voices merged automatically since the last call, so earlier lines can be relabelled.
+    pub fn take_merges(&self) -> Vec<Merge> {
+        std::mem::take(&mut *self.merges.lock().unwrap())
     }
 
     /// Names a speaker; an existing name merges both voices. Returns (old_name, surviving_id, name).
@@ -340,15 +455,47 @@ impl SpeakerRegistry {
     }
 
     // --- persistence (only named speakers survive a restart) ---
+    /// Where named voices of another voice model are kept: `speakers.<model>.json`.
+    fn set_aside_path(&self, model: &str) -> PathBuf {
+        let stem = model.trim_end_matches(".onnx");
+        self.path.with_file_name(format!("speakers.{stem}.json"))
+    }
+
+    fn read(path: &std::path::Path) -> Result<SavedFile> {
+        Ok(serde_json::from_str::<SavedFile>(&std::fs::read_to_string(path)?)?)
+    }
+
     fn load(&self) {
         if !self.path.exists() {
             return;
         }
-        let parsed = std::fs::read_to_string(&self.path)
-            .map_err(anyhow::Error::from)
-            .and_then(|t| serde_json::from_str::<SavedFile>(&t).map_err(anyhow::Error::from));
+        let mut parsed = Self::read(&self.path);
+        if let Ok(data) = &parsed {
+            if data.model != self.model {
+                // Voiceprints of another model can't be compared: keep them aside (they come back if that model is
+                // chosen again) and use the ones saved for this model, if any.
+                let aside = self.set_aside_path(&data.model);
+                let named = data.speakers.len();
+                if let Err(e) = std::fs::rename(&self.path, &aside) {
+                    log::error!("Could not set aside {}: {e}", self.path.display());
+                    return;
+                }
+                log::warn!("speakers.json was made with {}; kept as {}", data.model, aside.display());
+                let mine = self.set_aside_path(&self.model);
+                parsed = if mine.exists() {
+                    let r = Self::read(&mine);
+                    let _ = std::fs::rename(&mine, &self.path);
+                    r
+                } else {
+                    *self.notice.lock().unwrap() = Some(format!(
+                        "New voice model: the {named} named voice(s) need to be named again once (the old ones are kept in {})",
+                        aside.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    return;
+                };
+            }
+        }
         match parsed {
-            Ok(data) if data.model != MODEL_NAME => log::warn!("speakers.json was made with another model; ignoring it"),
             Ok(data) => {
                 let mut inner = self.inner.lock().unwrap();
                 for s in data.speakers {
@@ -358,6 +505,7 @@ impl SpeakerRegistry {
                         centroid: normalize(s.centroid),
                         count: s.count,
                         named: true,
+                        source: s.source.as_deref().and_then(Source::from_id),
                     });
                 }
             }
@@ -374,7 +522,7 @@ impl SpeakerRegistry {
 
     fn save_locked(&self, inner: &Inner) -> Result<()> {
         let data = SavedFile {
-            model: MODEL_NAME.to_string(),
+            model: self.model.clone(),
             speakers: inner
                 .speakers
                 .iter()
@@ -384,6 +532,7 @@ impl SpeakerRegistry {
                     name: s.name.clone(),
                     count: s.count,
                     centroid: s.centroid.iter().map(|x| (x * 1e5).round() / 1e5).collect(),
+                    source: s.source.map(|x| x.id().to_string()),
                 })
                 .collect(),
         };
@@ -401,10 +550,10 @@ mod tests {
 
     fn registry() -> SpeakerRegistry {
         let path = std::env::temp_dir().join(format!("transcribe-test-{}.json", random_id()));
-        let r = SpeakerRegistry::new(path, 0.75, 1.5);
+        let r = SpeakerRegistry::new(path, "", 0.75, 1.5);
         let mut inner = r.inner.lock().unwrap();
         for (id, name, c) in [("a", "Speaker 1", [1.0, 0.0]), ("b", "Speaker 2", [0.0, 1.0])] {
-            inner.speakers.push(Speaker { id: id.into(), name: name.into(), centroid: c.to_vec(), count: 1, named: false });
+            inner.speakers.push(Speaker { id: id.into(), name: name.into(), centroid: c.to_vec(), count: 1, named: false, source: Some(Source::Them) });
         }
         drop(inner);
         r
@@ -428,6 +577,7 @@ mod tests {
                     centroid: normalize(c.to_vec()),
                     count: 5,
                     named: *named,
+                    source: Some(Source::Them),
                 })
                 .collect(),
             next_number: 3,
@@ -436,26 +586,81 @@ mod tests {
         }
     }
 
+    const THEM: Source = Source::Them;
+
+    fn pick(i: &mut Inner, emb: &[f32]) -> Option<usize> {
+        i.assign(&normalize(emb.to_vec()), THEM, 0.75, true, None, &mut Vec::new())
+    }
+
     #[test]
     fn named_voice_wins_just_below_the_threshold() {
         let mut i = inner(&[("a", "Hanna", &[1.0, 0.0], true), ("b", "Speaker 2", &[0.0, 1.0], false)]);
         // 0.70 to Hanna (below 0.75, within the margin), 0.71 to the unnamed voice: Hanna.
-        assert_eq!(i.choose(&normalize(vec![0.70, 0.714]), 0.75, NAMED_MARGIN), Some(0));
+        assert_eq!(pick(&mut i, &[0.70, 0.714]), Some(0));
         // Clearly someone else: 0.6 to Hanna, 0.8 to the unnamed voice.
-        assert_eq!(i.choose(&normalize(vec![0.6, 0.8]), 0.75, NAMED_MARGIN), Some(1));
+        assert_eq!(pick(&mut i, &[0.6, 0.8]), Some(1));
         // Nobody close: a new voice (None).
         let mut j = inner(&[("a", "Hanna", &[1.0, 0.0, 0.0], true)]);
-        assert_eq!(j.choose(&[0.0, 0.0, 1.0], 0.75, NAMED_MARGIN), None);
+        assert_eq!(pick(&mut j, &[0.0, 0.0, 1.0]), None);
     }
 
     #[test]
     fn unnamed_voice_that_sounds_like_a_named_one_is_merged() {
         // "c" was created for Hanna's voice before she was named (voiceprints 0.8 alike).
         let mut i = inner(&[("a", "Hanna", &[1.0, 0.0, 0.0], true), ("c", "Speaker 3", &[0.8, 0.6, 0.0], false)]);
-        let chosen = i.choose(&normalize(vec![0.3, 0.95, 0.0]), 0.75, NAMED_MARGIN);
+        let mut merges = Vec::new();
+        let chosen = i.assign(&normalize(vec![0.3, 0.95, 0.0]), THEM, 0.75, true, None, &mut merges);
         assert_eq!(chosen.map(|k| i.speakers[k].name.as_str()), Some("Hanna"));
         assert_eq!(i.speakers.len(), 1);
         assert_eq!(i.resolve("c"), "a");
+        assert_eq!(merges.len(), 1);
+        assert_eq!((merges[0].from_name.as_str(), merges[0].into_name.as_str()), ("Speaker 3", "Hanna"));
+    }
+
+    #[test]
+    fn mic_and_speaker_voices_are_kept_apart() {
+        let mut i = inner(&[("a", "Hanna", &[1.0, 0.0], true)]);
+        // The same voiceprint on the mic is not Hanna (who was heard through the speakers).
+        assert_eq!(i.assign(&[1.0, 0.0], Source::Me, 0.75, true, None, &mut Vec::new()), None);
+        // An old saved voice (no source) matches once and then belongs to that source.
+        i.speakers[0].source = None;
+        assert_eq!(i.assign(&[1.0, 0.0], Source::Me, 0.75, true, None, &mut Vec::new()), Some(0));
+        assert_eq!(i.speakers[0].source, Some(Source::Me));
+        assert_eq!(i.assign(&[1.0, 0.0], THEM, 0.75, true, None, &mut Vec::new()), None);
+    }
+
+    #[test]
+    fn just_below_the_threshold_joins_the_best_voice_without_changing_it() {
+        let mut i = inner(&[("b", "Speaker 2", &[1.0, 0.0], false)]);
+        let emb = normalize(vec![0.72, (1.0f32 - 0.72 * 0.72).sqrt()]); // 0.72: grey zone
+        assert_eq!(i.assign(&emb, THEM, 0.75, true, None, &mut Vec::new()), Some(0));
+        assert_eq!(i.speakers[0].centroid, vec![1.0, 0.0], "not refined");
+        // Short audio in the grey zone of a lower bar still matches, but never creates a voice either way.
+        let far = normalize(vec![0.5, 0.866]);
+        assert_eq!(i.assign(&far, THEM, 0.75, true, None, &mut Vec::new()), None);
+    }
+
+    #[test]
+    fn the_last_speaker_keeps_the_turn_when_nearly_as_close() {
+        let mut i = inner(&[("a", "Speaker 1", &[1.0, 0.0, 0.0], false), ("b", "Speaker 2", &[0.0, 1.0, 0.0], false)]);
+        let emb = normalize(vec![0.70, 0.72, 0.0]); // b slightly closer, a spoke last
+        assert_eq!(i.assign(&emb, THEM, 0.75, true, Some("a"), &mut Vec::new()), Some(0));
+        assert_eq!(i.assign(&emb, THEM, 0.75, true, None, &mut Vec::new()), Some(1));
+    }
+
+    #[test]
+    fn two_unnamed_voices_of_one_person_are_merged() {
+        let mut i = inner(&[("a", "Speaker 1", &[1.0, 0.0, 0.0], false), ("b", "Speaker 2", &[0.82, 0.57, 0.0], false)]);
+        let mut merges = Vec::new();
+        let chosen = i.assign(&normalize(vec![0.9, 0.43, 0.0]), THEM, 0.75, true, None, &mut merges);
+        assert_eq!(i.speakers.len(), 1);
+        assert_eq!(chosen.map(|k| i.speakers[k].id.as_str()), Some("a"), "the older voice survives");
+        assert_eq!(i.resolve("b"), "a");
+        assert_eq!(merges[0].from_name, "Speaker 2");
+        // Different people (0.6 alike) stay apart.
+        let mut j = inner(&[("a", "Speaker 1", &[1.0, 0.0], false), ("b", "Speaker 2", &[0.6, 0.8], false)]);
+        j.assign(&[1.0, 0.0], THEM, 0.75, true, None, &mut Vec::new());
+        assert_eq!(j.speakers.len(), 2);
     }
 
     #[test]

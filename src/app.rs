@@ -29,6 +29,10 @@ pub enum UiEvent {
     AnswerDone { qid: u64, text: String },
     AnswerSkipped(u64),
     AnswerError { qid: u64, message: String },
+    /// Two voices were found to be one person: earlier lines of `from_id` now show `name`.
+    SpeakersMerged { from_id: String, into_id: String, name: String },
+    /// A final transcript was written; the window offers to open it.
+    FinalReady(PathBuf),
 }
 
 /// Sends events to the window and wakes it up (once the window exists).
@@ -68,8 +72,12 @@ pub const SETTING_KEYS: &[&str] = &[
     "answers.sources",
     "answers.context_lines",
     "whisper.language",
+    "whisper.vocabulary",
     "whisper.model",
     "whisper.backend",
+    "recording.save_audio",
+    "final.auto",
+    "final.model",
     "capture.calls_only",
     "capture.auto_stop_minutes",
     "speakers.threshold",
@@ -85,6 +93,15 @@ pub struct Core {
     /// What capture obeys: manual pause, or no call in calls-only mode.
     pub paused: Arc<AtomicBool>,
     pub manual_pause: AtomicBool,
+    /// Pressed Start at least once: the app starts paused, so a session name can be entered first.
+    started: AtomicBool,
+    /// Settings → Audio: also save the audio as MP3 (read by the recorder and the segmenters).
+    pub save_audio: AtomicBool,
+    /// A recording being transcribed again: status text and share done.
+    retranscribing: Mutex<Option<(String, f32)>>,
+    /// The final transcript being made (status text and share done), and the lock that runs them one by one.
+    finalizing: Mutex<Option<(String, f32)>>,
+    final_lock: Mutex<()>,
     pub calls_only: AtomicBool,
     pub call_app: Mutex<Option<String>>,
     /// Last transcribed line, or when recording (re)started: drives the auto stop after silence.
@@ -97,6 +114,8 @@ pub struct Core {
     catching_up: AtomicBool,
     engine: Mutex<Option<crate::engine::EngineInfo>>,
     pub partials: Option<Arc<LatestPartials>>,
+    /// When the speaker side (the call) had speech, for the mic leakage check.
+    pub them_activity: Arc<crate::segmenter::Activity>,
     pub speakers: Option<SpeakerRegistry>,
     pub speaker_sources: Vec<Source>,
     pub writer: TranscriptWriter,
@@ -127,6 +146,7 @@ impl Core {
         let speakers = (!speaker_sources.is_empty()).then(|| {
             SpeakerRegistry::new(
                 root().join("speakers.json"),
+                &cfg.str("speakers", "model"),
                 cfg.f64("speakers", "threshold"),
                 cfg.f64("speakers", "min_seconds"),
             )
@@ -135,7 +155,13 @@ impl Core {
         let core = Core {
             stop: AtomicBool::new(false),
             paused: Arc::new(AtomicBool::new(true)),
-            manual_pause: AtomicBool::new(false),
+            // Nothing is recorded until the user presses Start (after naming the session, if they like).
+            manual_pause: AtomicBool::new(true),
+            started: AtomicBool::new(false),
+            save_audio: AtomicBool::new(cfg.bool("recording", "save_audio")),
+            retranscribing: Mutex::new(None),
+            finalizing: Mutex::new(None),
+            final_lock: Mutex::new(()),
             calls_only: AtomicBool::new(cfg.bool("capture", "calls_only")),
             call_app: Mutex::new(None),
             last_speech: Mutex::new(Instant::now()),
@@ -146,6 +172,7 @@ impl Core {
             catching_up: AtomicBool::new(false),
             engine: Mutex::new(None),
             partials: cfg.bool("ui", "live_preview").then(|| Arc::new(LatestPartials::default())),
+            them_activity: Arc::default(),
             speakers,
             speaker_sources,
             writer: TranscriptWriter::new(resolve(&cfg.str("output", "directory"))),
@@ -158,6 +185,10 @@ impl Core {
             cfg: Mutex::new(cfg),
         };
         core.apply_pause();
+        if let Some(n) = core.speakers.as_ref().and_then(|s| s.take_notice()) {
+            core.ui.send(UiEvent::Note(n));
+        }
+        core.ui.send(UiEvent::Note("Not recording yet: enter a session name if you like, then press Start".into()));
         (core, rx)
     }
 
@@ -205,6 +236,9 @@ impl Core {
                     None => "Loading model…".into(),
                 };
             }
+            State::Paused if !self.started.load(Ordering::Relaxed) => {
+                parts.push("Ready – enter a session name and press Start".into())
+            }
             State::Paused => parts.push("Paused".into()),
             State::Waiting => parts.push("Waiting for a call…".into()),
             _ => {
@@ -220,6 +254,12 @@ impl Core {
         }
         if self.catching_up.load(Ordering::Relaxed) {
             parts.push("fast model (catching up)".into());
+        }
+        if let Some((text, done)) = self.retranscribing.lock().unwrap().as_ref() {
+            parts.push(format!("re-transcribing: {text} {:.0} %", done * 100.0));
+        }
+        if let Some((text, done)) = self.finalizing.lock().unwrap().as_ref() {
+            parts.push(format!("final transcript: {text} {:.0} %", done * 100.0));
         }
         parts.join(" · ")
     }
@@ -309,9 +349,23 @@ impl Core {
 
     // --- actions ---
     pub fn toggle_pause(&self) {
+        if !self.started.swap(true, Ordering::Relaxed) {
+            log::info!("Recording started");
+        }
         self.manual_pause.fetch_xor(true, Ordering::Relaxed);
         self.silence_paused.store(false, Ordering::Relaxed);
         self.apply_pause();
+    }
+
+    /// Text for the pause button and tray item.
+    pub fn pause_label(&self) -> &'static str {
+        if !self.started.load(Ordering::Relaxed) {
+            "Start"
+        } else if self.manual_pause.load(Ordering::Relaxed) {
+            "Resume"
+        } else {
+            "Pause"
+        }
     }
 
     pub fn set_calls_only(&self, calls_only: bool) {
@@ -381,6 +435,9 @@ impl Core {
                 self.cfg.lock().unwrap().set(section, name, value.clone());
                 log::info!("Claude {}", if value.as_bool() == Some(true) { "enabled" } else { "disabled" });
                 continue;
+            }
+            if key == "recording.save_audio" {
+                self.save_audio.store(value.as_bool() == Some(true), Ordering::Relaxed);
             }
             if key == "speakers.threshold" {
                 if let (Some(s), Some(t)) = (&self.speakers, value.as_float()) {
@@ -458,6 +515,17 @@ impl Core {
         Some(result)
     }
 
+    /// Voices merged automatically: earlier lines in the file, the answers context and the window follow.
+    pub fn apply_merges(&self, merges: Vec<crate::speakers::Merge>) {
+        for m in merges {
+            if let Err(e) = self.writer.rename(&m.from_name, &m.into_name) {
+                log::error!("Could not update transcript file: {e}");
+            }
+            self.answerer.rename(&m.from_name, &m.into_name);
+            self.ui.send(UiEvent::SpeakersMerged { from_id: m.from_id, into_id: m.into_id, name: m.into_name });
+        }
+    }
+
     /// "New transcript": later lines go to a new file in a new folder; Claude no longer sees the old lines.
     pub fn new_transcript(&self) {
         let suffix = self.call_app.lock().unwrap().clone().unwrap_or_default();
@@ -465,6 +533,163 @@ impl Core {
         self.answerer.reset_context();
         log::info!("New transcript started");
         self.ui.send(UiEvent::Note(format!("New transcript started {}", Local::now().format("%H:%M"))));
+    }
+
+    /// Names the session: appended to the transcript folder, which is renamed if it already exists.
+    pub fn set_session_name(&self, name: &str) {
+        let stamp = Local::now().format("%H:%M");
+        match self.writer.set_tag(name) {
+            Ok(()) => {
+                let tag = self.writer.tag();
+                log::info!("Session name: {tag:?}");
+                let note = if tag.is_empty() { format!("Session name removed {stamp}") } else { format!("Session name \"{tag}\" {stamp}") };
+                self.ui.send(UiEvent::Note(note));
+            }
+            Err(e) => {
+                log::error!("Could not rename the transcript folder: {e}");
+                self.ui.send(UiEvent::Note(format!("Could not rename the transcript folder ({e}); the name stays as it was")));
+            }
+        }
+    }
+
+    /// The recorder closed an MP3 (new transcript, call ended, or saving switched off): make the final
+    /// transcript of it in the background if `[final] auto` is on and the recording is long enough.
+    pub fn on_recording_finished(self: &Arc<Self>, audio: PathBuf, seconds: f64) {
+        let auto = self.cfg.lock().unwrap().bool("final", "auto");
+        if !auto || self.stop.load(Ordering::Relaxed) || seconds < 60.0 {
+            return;
+        }
+        self.make_final(audio);
+    }
+
+    pub fn finalizing(&self) -> bool {
+        self.finalizing.lock().unwrap().is_some()
+    }
+
+    /// While someone is speaking in a live recording, the final pass waits, so it doesn't slow the live
+    /// transcript down (both use the GPU).
+    fn live_busy(&self) -> bool {
+        self.state() == State::Recording && self.last_speech.lock().unwrap().elapsed() < Duration::from_secs(120)
+    }
+
+    /// Makes `<transcript>_final.txt` for a recording (MP3 next to its transcript) in the background.
+    pub fn make_final(self: &Arc<Self>, audio: PathBuf) {
+        let core = self.clone();
+        std::thread::Builder::new()
+            .name("final".into())
+            .spawn(move || {
+                let _one_at_a_time = core.final_lock.lock().unwrap();
+                let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let (job, speech, threads, beam) = {
+                    let c = core.cfg.lock().unwrap();
+                    let job = crate::finalpass::FinalJob {
+                        audio: audio.clone(),
+                        model: c.str("final", "model"),
+                        backend: c.str("final", "backend"),
+                        language: c.str("whisper", "language"),
+                        vocabulary: c.str("whisper", "vocabulary"),
+                        voice_model: core.speakers.as_ref().map_or_else(|| c.str("speakers", "model"), |s| s.model().to_string()),
+                        named: core.speakers.as_ref().map(|s| s.named_voiceprints()).unwrap_or_default(),
+                        voice_threshold: core.speakers.as_ref().map_or(0.75, |s| s.threshold()),
+                        cluster_threshold: c.f64("final", "cluster_threshold") as f32,
+                    };
+                    let speech = crate::retranscribe::SpeechParams {
+                        silence_seconds: c.f64("segmenter", "silence_seconds"),
+                        min_speech_seconds: c.f64("segmenter", "min_speech_seconds"),
+                        min_rms: c.f64("segmenter", "min_rms") as f32,
+                        noise_ratio: c.f64("segmenter", "noise_ratio") as f32,
+                    };
+                    (job, speech, c.i64("whisper", "cpu_threads") as i32, c.i64("whisper", "beam_size") as i32)
+                };
+                log::info!("Final transcript of {name} with '{}' ({})", job.model, job.backend);
+                let mut progress = |text: &str, done: f32| {
+                    let mut waited = false;
+                    while core.live_busy() && !core.stop.load(Ordering::Relaxed) {
+                        *core.finalizing.lock().unwrap() = Some(("waiting for a pause in the call".into(), done));
+                        core.ui.repaint();
+                        waited = true;
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                    if waited {
+                        log::info!("Final transcript continues");
+                    }
+                    *core.finalizing.lock().unwrap() = Some((text.to_string(), done));
+                    core.ui.repaint();
+                };
+                let result = crate::finalpass::run(&job, speech, threads, beam, &mut progress);
+                *core.finalizing.lock().unwrap() = None;
+                core.ui.repaint();
+                match result {
+                    Ok((out, voices)) => {
+                        let file = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        core.ui.send(UiEvent::Note(format!("Final transcript ready ({voices} call voice(s)): {file}")));
+                        core.ui.send(UiEvent::FinalReady(out));
+                    }
+                    Err(e) => {
+                        log::error!("Final transcript of {name} failed: {e:#}");
+                        core.ui.send(UiEvent::Note(format!("Final transcript of {name} failed: {e:#}")));
+                    }
+                }
+            })
+            .expect("spawn final thread");
+    }
+
+    /// The current transcript's recording, if audio is being (or was) saved for it.
+    pub fn current_recording(&self) -> Option<PathBuf> {
+        Some(self.writer.path().with_extension("mp3")).filter(|p| p.exists())
+    }
+
+    pub fn retranscribing(&self) -> bool {
+        self.retranscribing.lock().unwrap().is_some()
+    }
+
+    /// Settings → Audio: transcribes a saved recording again in the background with the given model and engine.
+    pub fn retranscribe(self: &Arc<Self>, job: crate::retranscribe::Job) {
+        {
+            let mut r = self.retranscribing.lock().unwrap();
+            if r.is_some() {
+                return;
+            }
+            *r = Some(("starting".into(), 0.0));
+        }
+        let (speech, threads, beam) = {
+            let c = self.cfg.lock().unwrap();
+            (
+                crate::retranscribe::SpeechParams {
+                    silence_seconds: c.f64("segmenter", "silence_seconds"),
+                    min_speech_seconds: c.f64("segmenter", "min_speech_seconds"),
+                    min_rms: c.f64("segmenter", "min_rms") as f32,
+                    noise_ratio: c.f64("segmenter", "noise_ratio") as f32,
+                },
+                c.i64("whisper", "cpu_threads") as i32,
+                c.i64("whisper", "beam_size") as i32,
+            )
+        };
+        let core = self.clone();
+        std::thread::Builder::new()
+            .name("retranscribe".into())
+            .spawn(move || {
+                let name = job.file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                core.ui.send(UiEvent::Note(format!("Transcribing {name} again with '{}' ({})…", job.model, job.backend)));
+                let mut progress = |text: &str, done: f32| {
+                    *core.retranscribing.lock().unwrap() = Some((text.to_string(), done));
+                    core.ui.repaint();
+                };
+                let result = crate::retranscribe::run(&job, speech, threads, beam, &mut progress);
+                *core.retranscribing.lock().unwrap() = None;
+                match result {
+                    Ok(out) => {
+                        let file = out.file_name().unwrap_or_default().to_string_lossy();
+                        core.ui.send(UiEvent::Note(format!("Re-transcription saved: {file}")));
+                        crate::shell_open(&out);
+                    }
+                    Err(e) => {
+                        log::error!("Re-transcription failed: {e:#}");
+                        core.ui.send(UiEvent::Note(format!("Re-transcription of {name} failed: {e:#}")));
+                    }
+                }
+            })
+            .expect("spawn retranscribe thread");
     }
 
     pub fn ask(&self, time: &str, label: &str, text: &str) {

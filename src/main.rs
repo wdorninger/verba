@@ -9,10 +9,13 @@ mod capture;
 mod claude;
 mod config;
 mod engine;
+mod finalpass;
 mod logger;
 mod markdown;
 mod models;
 mod openvino;
+mod recorder;
+mod retranscribe;
 mod screenshots;
 mod segmenter;
 mod speakers;
@@ -71,49 +74,110 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
     std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn thread")
 }
 
-/// `--transcribe <file.wav>`: runs Whisper and voice recognition on a 16 kHz mono 16-bit WAV and prints the
-/// lines, to check the installation without a call.
-/// Samples of a 16 kHz mono 16-bit WAV file.
-fn read_wav(path: &str) -> anyhow::Result<Vec<f32>> {
-    let bytes = std::fs::read(path)?;
-    let data = bytes.windows(4).position(|w| w == b"data").ok_or_else(|| anyhow::anyhow!("not a WAV file"))? + 8;
-    Ok(bytes[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect())
+/// Mono 16 kHz samples of an audio file (channels mixed), for `--feed`.
+fn read_audio(path: &str) -> anyhow::Result<Vec<f32>> {
+    let channels = retranscribe::decode(Path::new(path))?;
+    let n = channels.len() as f32;
+    Ok((0..channels[0].len()).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / n).collect())
 }
 
-fn transcribe_file(path: &str) -> anyhow::Result<()> {
-    let audio = read_wav(path)?;
+fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+/// `--transcribe <file.mp3|wav> [--model small] [--backend gpu|cpu] [--language en] [--vocabulary "A, B"]`: transcribes a recording
+/// like Settings → Audio does, writes `<file>_<model>-<engine>.txt` next to it and prints it (also to check the
+/// installation without a call). Model, engine and language default to config.toml.
+fn transcribe_file(args: &[String], path: &str) -> anyhow::Result<()> {
     let cfg = Config::load();
+    let job = retranscribe::Job {
+        file: std::path::PathBuf::from(path),
+        model: arg(args, "--model").map_or_else(|| cfg.str("whisper", "model"), str::to_string),
+        backend: arg(args, "--backend").map_or_else(|| cfg.str("whisper", "backend"), str::to_string),
+        language: arg(args, "--language").map_or_else(|| cfg.str("whisper", "language"), str::to_string),
+        vocabulary: arg(args, "--vocabulary").map_or_else(|| cfg.str("whisper", "vocabulary"), str::to_string),
+    };
+    let speech = retranscribe::SpeechParams {
+        silence_seconds: cfg.f64("segmenter", "silence_seconds"),
+        min_speech_seconds: cfg.f64("segmenter", "min_speech_seconds"),
+        min_rms: cfg.f64("segmenter", "min_rms") as f32,
+        noise_ratio: cfg.f64("segmenter", "noise_ratio") as f32,
+    };
     let started = Instant::now();
-    let mut model =
-        engine::Engine::load(&cfg.str("whisper", "model"), &cfg.str("whisper", "backend"), cfg.i64("whisper", "cpu_threads") as i32, cfg.i64("whisper", "beam_size") as i32)?.0;
-    let language = cfg.str("whisper", "language");
-    println!("model loaded in {:.1} s", started.elapsed().as_secs_f32());
-    let voices = speakers::Embedder::load()?;
-    let mut parts = Vec::new();
-    for _ in 0..3 {
-        let started = Instant::now();
-        let (p, language) = model.transcribe(&audio, (!language.is_empty()).then_some(language.as_str()))?;
-        println!("transcribed {:.1} s of audio in {:.1} s, language {language:?}", audio.len() as f32 / 16000.0, started.elapsed().as_secs_f32());
-        parts = p;
-    }
-    for (start, end, text) in parts {
-        let a = (start * 16000.0) as usize;
-        let b = ((end * 16000.0) as usize).min(audio.len());
-        let voice = if b > a + 8000 { voices.embed(&audio[a..b]).map(|e| format!("{:.3}", e[0])).unwrap_or_default() } else { String::new() };
-        println!("[{start:5.1}-{end:5.1}] {text}  (voiceprint[0]={voice})");
-    }
+    let mut last = String::new();
+    let mut progress = |text: &str, done: f32| {
+        let line = format!("{text} {:.0} %", done * 100.0);
+        if line != last {
+            println!("[{:6.1} s] {line}", started.elapsed().as_secs_f32());
+            last = line;
+        }
+    };
+    let threads = cfg.i64("whisper", "cpu_threads") as i32;
+    let out = retranscribe::run(&job, speech, threads, cfg.i64("whisper", "beam_size") as i32, &mut progress)?;
+    println!("written to {}
+", out.display());
+    print!("{}", std::fs::read_to_string(&out)?);
+    Ok(())
+}
+
+/// `--final <file.mp3> [--model large-v3-turbo] [--backend gpu]`: makes the final transcript of a recording
+/// (as after a call) and prints it. Names come from `speakers.json` and the transcript next to the recording.
+fn final_file(args: &[String], path: &str) -> anyhow::Result<()> {
+    let cfg = Config::load();
+    let registry = speakers::SpeakerRegistry::new(
+        config::root().join("speakers.json"),
+        &cfg.str("speakers", "model"),
+        cfg.f64("speakers", "threshold"),
+        cfg.f64("speakers", "min_seconds"),
+    );
+    let job = finalpass::FinalJob {
+        audio: std::path::PathBuf::from(path),
+        model: arg(args, "--model").map_or_else(|| cfg.str("final", "model"), str::to_string),
+        backend: arg(args, "--backend").map_or_else(|| cfg.str("final", "backend"), str::to_string),
+        language: cfg.str("whisper", "language"),
+        vocabulary: cfg.str("whisper", "vocabulary"),
+        voice_model: registry.model().to_string(),
+        named: registry.named_voiceprints(),
+        voice_threshold: registry.threshold(),
+        cluster_threshold: arg(args, "--cluster-threshold").and_then(|t| t.parse().ok()).unwrap_or(cfg.f64("final", "cluster_threshold") as f32),
+    };
+    let speech = retranscribe::SpeechParams {
+        silence_seconds: cfg.f64("segmenter", "silence_seconds"),
+        min_speech_seconds: cfg.f64("segmenter", "min_speech_seconds"),
+        min_rms: cfg.f64("segmenter", "min_rms") as f32,
+        noise_ratio: cfg.f64("segmenter", "noise_ratio") as f32,
+    };
+    let started = Instant::now();
+    let mut last = String::new();
+    let mut progress = |text: &str, done: f32| {
+        let line = format!("{text} {:.0} %", done * 100.0);
+        if line != last {
+            println!("[{:6.1} s] {line}", started.elapsed().as_secs_f32());
+            last = line;
+        }
+    };
+    let (out, _) = finalpass::run(&job, speech, cfg.i64("whisper", "cpu_threads") as i32, cfg.i64("whisper", "beam_size") as i32, &mut progress)?;
+    println!("written to {}
+", out.display());
+    print!("{}", std::fs::read_to_string(&out)?);
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let console = args.iter().any(|a| a == "--console" || a == "--transcribe");
+    let console = args.iter().any(|a| a == "--console" || a == "--transcribe" || a == "--final");
     if console {
         attach_console();
     }
     logger::init(console);
     if let Some(i) = args.iter().position(|a| a == "--transcribe") {
-        if let Err(e) = transcribe_file(args.get(i + 1).map(String::as_str).unwrap_or("")) {
+        if let Err(e) = transcribe_file(&args, args.get(i + 1).map(String::as_str).unwrap_or("")) {
+            println!("error: {e:#}");
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--final") {
+        if let Err(e) = final_file(&args, args.get(i + 1).map(String::as_str).unwrap_or("")) {
             println!("error: {e:#}");
         }
         return;
@@ -135,12 +199,21 @@ fn main() {
     // Threads joined on shutdown, in this order, each with how long it may take to finish.
     let mut senders = HashMap::new();
     let mut segmenters = Vec::new();
-    for source in sources {
+    let (record_tx, record_rx) = crossbeam_channel::unbounded();
+    for &source in &sources {
         let (tx, rx) = crossbeam_channel::unbounded();
         senders.insert(source, tx);
-        let (core, out) = (core.clone(), chunk_tx.clone());
-        segmenters.push(spawn(&format!("segmenter-{}", source.id()), move || segmenter::run(core, source, rx, out)));
+        let (core, out, record) = (core.clone(), chunk_tx.clone(), record_tx.clone());
+        segmenters.push(spawn(&format!("segmenter-{}", source.id()), move || segmenter::run(core, source, rx, out, record)));
     }
+    drop(record_tx); // the recorder ends when the segmenters are gone
+    let recorder = {
+        let core = core.clone();
+        // Left = mic, right = speakers.
+        let order: Vec<segmenter::Source> =
+            [segmenter::Source::Me, segmenter::Source::Them].into_iter().filter(|s| sources.contains(s)).collect();
+        spawn("recorder", move || recorder::run(core, order, record_rx))
+    };
     // `--feed a.wav b.wav …`: once the model is loaded, push WAV files (16 kHz mono) through the pipeline as if they
     // came from the speakers, to test transcription, voices and the window without a call.
     if let Some(i) = args.iter().position(|a| a == "--feed") {
@@ -153,7 +226,7 @@ fn main() {
             // Laid out back to back with a 1 s pause, ending now, like a real conversation.
             let clips: Vec<Vec<f32>> = files
                 .iter()
-                .filter_map(|f| read_wav(f).map_err(|e| log::error!("--feed {f}: {e:#}")).ok())
+                .filter_map(|f| read_audio(f).map_err(|e| log::error!("--feed {f}: {e:#}")).ok())
                 .collect();
             let total_ms: i64 = clips.iter().map(|a| a.len() as i64 / 16 + 1000).sum();
             let mut start = chrono::Local::now() - chrono::TimeDelta::milliseconds(total_ms);
@@ -177,6 +250,7 @@ fn main() {
     for s in segmenters {
         core.add_thread(s, Duration::from_secs(2));
     }
+    core.add_thread(recorder, Duration::from_secs(5));
     // Give the model a chance to finish what was already captured.
     core.add_thread(transcriber, Duration::from_secs(60));
     {

@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use crate::app::{Core, UiEvent};
 use crate::segmenter::{Chunk, RATE, Source};
 use crate::engine::Engine;
-use crate::whisper::{Part, Whisper};
+use crate::whisper::{Part, Prompt, Whisper};
 
 /// Phrases Whisper tends to invent on near-silent audio.
 const HALLUCINATIONS: &[&str] = &[
@@ -40,75 +40,402 @@ fn is_annotation(text: &str) -> bool {
         || t.chars().all(|c| c == '♪' || c == '♫' || !c.is_alphanumeric())
 }
 
+/// A word or phrase repeated more often than this in a row is a Whisper loop ("no, no, no, …"), not speech.
+const MAX_REPEATS: usize = 3;
+
+fn word_key(w: &str) -> String {
+    w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Reduces phrases of 1–4 words repeated more than `MAX_REPEATS` times in a row to one occurrence.
+/// Returns the text and whether anything was removed.
+pub(crate) fn collapse_repeats(text: &str) -> (String, bool) {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    let mut changed = false;
+    for n in 1..=4 {
+        let keys: Vec<String> = words.iter().map(|w| word_key(w)).collect();
+        let mut out: Vec<&str> = Vec::with_capacity(words.len());
+        let mut i = 0;
+        while i < words.len() {
+            let mut reps = 1;
+            if i + n <= words.len() && keys[i..i + n].iter().any(|k| !k.is_empty()) {
+                while i + (reps + 1) * n <= words.len() && keys[i + reps * n..i + (reps + 1) * n] == keys[i..i + n] {
+                    reps += 1;
+                }
+            }
+            if reps > MAX_REPEATS {
+                out.extend_from_slice(&words[i..i + n]);
+                i += reps * n;
+                changed = true;
+            } else {
+                out.push(words[i]);
+                i += 1;
+            }
+        }
+        words = out;
+    }
+    (words.join(" "), changed)
+}
+
+/// Drops Whisper's non-speech annotations and the phrases it invents on near-silent audio, and cuts
+/// repetition loops (also across segments). Returns the parts and whether a loop was cut.
+pub(crate) fn clean_parts(mut parts: Vec<Part>) -> (Vec<Part>, bool) {
+    parts.retain(|p| !is_annotation(&p.2));
+    let joined = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+    if HALLUCINATIONS.contains(&joined.as_str()) {
+        return (Vec::new(), false);
+    }
+    let mut shortened = false;
+    for p in &mut parts {
+        let (text, changed) = collapse_repeats(&p.2);
+        if changed {
+            log::info!("Cut a repetition loop: {:.80}…", p.2);
+            p.2 = text;
+            shortened = true;
+        }
+    }
+    // The same segment again and again ("Thank you." "Thank you." …): keep the first. Short runs (up to
+    // MAX_REPEATS) are real speech ("Yes." "Yes.").
+    let mut out: Vec<Part> = Vec::with_capacity(parts.len());
+    let mut i = 0;
+    while i < parts.len() {
+        let key = word_key(&parts[i].2);
+        let run = parts[i..].iter().take_while(|p| word_key(&p.2) == key).count();
+        if run > MAX_REPEATS {
+            let mut kept = parts[i].clone();
+            kept.1 = parts[i + run - 1].1; // the kept segment spans the repeats
+            out.push(kept);
+            shortened = true;
+        } else {
+            out.extend_from_slice(&parts[i..i + run]);
+        }
+        i += run;
+    }
+    // Whisper's own garbage test: text that compresses extremely well is repetitive nonsense.
+    let before = out.len();
+    out.retain(|p| compression_ratio(&p.2) <= MAX_COMPRESSION_RATIO);
+    if out.len() < before {
+        log::info!("Dropped {} repetitive segment(s)", before - out.len());
+        shortened = true;
+    }
+    (out, shortened)
+}
+
+/// Whisper (and faster-whisper) treat output above this as a failed decode.
+const MAX_COMPRESSION_RATIO: f64 = 2.4;
+
+/// Text length divided by its zlib-compressed length; short texts don't compress and score low.
+pub(crate) fn compression_ratio(text: &str) -> f64 {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = z.write_all(text.as_bytes());
+    let compressed = z.finish().map(|v| v.len()).unwrap_or(1).max(1);
+    text.len() as f64 / compressed as f64
+}
+
+/// Groups of consecutive parts for voice recognition: a long sentence alone; consecutive short sentences
+/// together until they reach `min_seconds` (a voiceprint of under ~1.5 s is mostly noise).
+pub(crate) fn voice_groups(parts: &[Part], min_seconds: f32) -> Vec<std::ops::Range<usize>> {
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut short_since: Option<usize> = None;
+    let len = |p: &Part| (p.1 - p.0).max(0.0);
+    for (i, p) in parts.iter().enumerate() {
+        if len(p) >= min_seconds {
+            if let Some(s) = short_since.take() {
+                groups.push(s..i);
+            }
+            groups.push(i..i + 1);
+        } else {
+            let s = *short_since.get_or_insert(i);
+            if parts[s..=i].iter().map(len).sum::<f32>() >= min_seconds {
+                groups.push(s..i + 1);
+                short_since = None;
+            }
+        }
+    }
+    if let Some(s) = short_since {
+        groups.push(s..parts.len());
+    }
+    groups
+}
+
+/// Loudness of the speech in a chunk: the 90th percentile of its 30 ms frame levels.
+pub(crate) fn speech_level(audio: &[f32]) -> f32 {
+    let mut levels: Vec<f32> = audio
+        .chunks(480)
+        .filter(|f| f.len() == 480)
+        .map(|f| (f.iter().map(|v| v * v).sum::<f32>() / f.len() as f32).sqrt())
+        .collect();
+    if levels.is_empty() {
+        return 0.0;
+    }
+    levels.sort_by(f32::total_cmp);
+    levels[(levels.len() * 9 / 10).min(levels.len() - 1)]
+}
+
+/// Remembers how loud the user speaks into the mic (chunks without call audio at the same time), so a quiet
+/// mic chunk while others speak can be recognised as leakage or noise.
+#[derive(Default)]
+pub(crate) struct MicLevel {
+    recent: VecDeque<f32>,
+}
+
+impl MicLevel {
+    const KEEP: usize = 30;
+    const MIN: usize = 5;
+
+    pub fn add(&mut self, level: f32) {
+        if self.recent.len() == Self::KEEP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(level);
+    }
+
+    pub fn median(&self) -> Option<f32> {
+        if self.recent.len() < Self::MIN {
+            return None;
+        }
+        let mut v: Vec<f32> = self.recent.iter().copied().collect();
+        v.sort_by(f32::total_cmp);
+        Some(v[v.len() / 2])
+    }
+
+    /// True when a mic chunk overlapping call audio is too quiet to be the user speaking.
+    pub fn is_leak(&self, level: f32, overlap: f64, ratio: f64) -> bool {
+        ratio > 0.0 && overlap >= 0.5 && self.median().is_some_and(|m| (level as f64) < ratio * m as f64)
+    }
+}
+
+/// The end of the text, about `max` characters, starting at a word.
+fn tail(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let start = text.char_indices().rev().nth(max - 1).map_or(0, |(i, _)| i);
+    let rest = &text[start..];
+    rest.split_once(' ').map_or(rest, |(_, r)| r).to_string()
+}
+
+/// Keeps letters, digits, `-`, `_` and spaces (spaces become `-`): safe in a folder name.
+pub fn clean_name(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| c.is_alphanumeric() || "-_ ".contains(*c)).collect();
+    clean.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// `<date_time>[_App][_TAG]`
+fn folder_name(stamp: &str, suffix: &str, tag: &str) -> String {
+    let mut name = stamp.to_string();
+    for part in [suffix, tag] {
+        let part = clean_name(part);
+        if !part.is_empty() {
+            name.push('_');
+            name.push_str(&part);
+        }
+    }
+    name
+}
+
+struct WriterState {
+    /// Call app the transcript belongs to ("Teams"), if any.
+    suffix: String,
+    /// Session name chosen by the user, appended to the folder name.
+    tag: String,
+    /// Start time ("2026-11-13_09-17-48") once the folder exists; until then the name isn't fixed yet.
+    stamp: Option<String>,
+    /// Bumped by every new transcript, so the recorder notices it must start a new audio file.
+    generation: u64,
+    /// The MP3 being written (it may still belong to the previous transcript until the recorder finishes it).
+    audio: Option<(PathBuf, std::fs::File)>,
+}
+
+impl WriterState {
+    fn name(&self) -> String {
+        let stamp = self.stamp.clone().unwrap_or_else(|| Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+        folder_name(&stamp, &self.suffix, &self.tag)
+    }
+}
+
 pub struct TranscriptWriter {
     directory: PathBuf,
-    inner: Mutex<(PathBuf, String)>, // current file, header written with its first line
+    inner: Mutex<WriterState>,
 }
 
 impl TranscriptWriter {
     pub fn new(directory: PathBuf) -> TranscriptWriter {
         let _ = std::fs::create_dir_all(&directory);
-        let w = TranscriptWriter { directory, inner: Mutex::new((PathBuf::new(), String::new())) };
-        w.new_file("");
-        w
+        let state = WriterState { suffix: String::new(), tag: String::new(), stamp: None, generation: 0, audio: None };
+        TranscriptWriter { directory, inner: Mutex::new(state) }
     }
 
     pub fn directory(&self) -> &PathBuf {
         &self.directory
     }
 
+    fn path_of(&self, s: &WriterState) -> PathBuf {
+        let name = s.name();
+        self.directory.join(&name).join(format!("{name}.txt"))
+    }
+
+    /// The current transcript file. Before the first line it is only the planned name (with the current time).
     pub fn path(&self) -> PathBuf {
-        self.inner.lock().unwrap().0.clone()
+        self.path_of(&self.inner.lock().unwrap())
+    }
+
+    pub fn tag(&self) -> String {
+        self.inner.lock().unwrap().tag.clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().unwrap().generation
+    }
+
+    /// Fixes the folder name (start time = now) and creates the folder.
+    fn create(&self, s: &mut WriterState) -> std::io::Result<PathBuf> {
+        if s.stamp.is_none() {
+            s.stamp = Some(Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+        }
+        let path = self.path_of(s);
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        Ok(path)
     }
 
     /// The current transcript's own folder (screenshots and the summary go there too), created on demand.
     pub fn folder(&self) -> std::io::Result<PathBuf> {
-        let path = self.path();
-        let folder = path.parent().map(PathBuf::from).unwrap_or_else(|| self.directory.clone());
-        std::fs::create_dir_all(&folder)?;
-        Ok(folder)
+        let path = self.create(&mut self.inner.lock().unwrap())?;
+        Ok(path.parent().map(PathBuf::from).unwrap_or_else(|| self.directory.clone()))
     }
 
     /// Starts a fresh transcript, e.g. one per call or from the "New transcript" button. Each transcript gets
-    /// its own folder: `<directory>\<date_time>[_App]\<date_time>[_App].txt`.
+    /// its own folder: `<directory>\<date_time>[_App][_TAG]\<same name>.txt`, created with its first line, so
+    /// starts without speech leave nothing behind. A session name entered before anything was written carries
+    /// over to the new transcript; otherwise it belonged to the finished one and is cleared.
     pub fn new_file(&self, suffix: &str) {
-        let now = Local::now();
-        let mut name = now.format("%Y-%m-%d_%H-%M-%S").to_string();
-        if !suffix.is_empty() {
-            let clean: String =
-                suffix.chars().filter(|c| c.is_alphanumeric() || "-_ ".contains(*c)).collect::<String>();
-            name.push('_');
-            name.push_str(&clean.trim().replace(' ', "-"));
+        let mut s = self.inner.lock().unwrap();
+        if s.stamp.is_some() {
+            s.tag.clear();
         }
-        let path = self.directory.join(&name).join(format!("{name}.txt"));
-        // Folder and file are only created with the first line, so starts without speech leave nothing behind.
-        let header = format!(
-            "# Transcript started {}{}\n",
-            now.format("%Y-%m-%d %H:%M:%S"),
-            if suffix.is_empty() { String::new() } else { format!(" ({suffix})") }
-        );
-        log::info!("Next transcript file: {}", path.display());
-        *self.inner.lock().unwrap() = (path, header);
+        s.suffix = suffix.to_string();
+        s.stamp = None;
+        s.generation += 1;
+        log::info!("New transcript (folder created with the first line): {}", s.name());
     }
 
     pub fn append(&self, line: &str) {
-        let inner = self.inner.lock().unwrap();
-        let new = !inner.0.exists();
-        let result = inner
-            .0
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&inner.0))
-            .and_then(|mut f| f.write_all(format!("{}{line}\n", if new { inner.1.as_str() } else { "" }).as_bytes()));
+        let mut s = self.inner.lock().unwrap();
+        let result = self.create(&mut s).and_then(|path| {
+            let header = if path.exists() { String::new() } else { header(&s) };
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(format!("{header}{line}\n").as_bytes()))
+        });
         if let Err(e) = result {
-            log::error!("Could not write {}: {e}", inner.0.display());
+            log::error!("Could not write {}: {e}", self.path_of(&s).display());
         }
+    }
+
+    /// Appends encoded audio to `<transcript>.mp3`; while a file is open, bytes go to it. A new file is only
+    /// opened for the transcript of `generation` once it has its first line. Returns false when the bytes were
+    /// not written (yet), so the caller keeps them.
+    pub fn write_audio(&self, generation: u64, bytes: &[u8]) -> std::io::Result<bool> {
+        let mut s = self.inner.lock().unwrap();
+        if s.audio.is_none() {
+            if generation != s.generation || s.stamp.is_none() || !self.path_of(&s).exists() {
+                return Ok(false);
+            }
+            let path = self.path_of(&s).with_extension("mp3");
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            log::info!("Saving audio to {}", path.display());
+            s.audio = Some((path, file));
+        }
+        s.audio.as_mut().unwrap().1.write_all(bytes)?;
+        Ok(true)
+    }
+
+    /// Appends to `<audio file>.timeline` (only while an audio file is open).
+    pub fn write_timeline(&self, text: &str) -> std::io::Result<()> {
+        let s = self.inner.lock().unwrap();
+        let Some((path, _)) = &s.audio else { return Ok(()) };
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.with_extension("timeline"))
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+    }
+
+    /// Writes the encoder's last bytes and closes the audio file; returns its path.
+    pub fn close_audio(&self, tail: &[u8]) -> Option<PathBuf> {
+        let mut s = self.inner.lock().unwrap();
+        let (path, mut file) = s.audio.take()?;
+        if let Err(e) = file.write_all(tail) {
+            log::error!("Could not write {}: {e}", path.display());
+        }
+        Some(path)
+    }
+
+    /// Sets the session name. When the folder already exists, it and the files named after it are renamed.
+    pub fn set_tag(&self, tag: &str) -> std::io::Result<()> {
+        let tag = clean_name(tag);
+        let mut s = self.inner.lock().unwrap();
+        if s.tag == tag {
+            return Ok(());
+        }
+        let exists = s.stamp.is_some() && self.path_of(&s).parent().is_some_and(|f| f.exists());
+        if !exists {
+            s.tag = tag;
+            return Ok(());
+        }
+        let old_name = s.name();
+        let old_folder = self.directory.join(&old_name);
+        // Windows can't rename a folder with an open file in it: close the MP3 and reopen it afterwards.
+        let reopen = match &s.audio {
+            Some((p, _)) if p.parent() == Some(old_folder.as_path()) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                s.audio = None;
+                Some(name)
+            }
+            _ => None,
+        };
+        let old_tag = std::mem::replace(&mut s.tag, tag);
+        let new_name = s.name();
+        let new_folder = self.directory.join(&new_name);
+        let mut result = rename_session(&old_folder, &new_folder, &old_name, &new_name);
+        if result.is_ok() {
+            // The header line names the session too.
+            let path = self.path_of(&s);
+            if path.exists() {
+                result = std::fs::read_to_string(&path).and_then(|text| {
+                    let rest = text.split_once('\n').map_or("", |(_, r)| r);
+                    std::fs::write(&path, format!("{}{rest}", header(&s)))
+                });
+            }
+        } else {
+            s.tag = old_tag;
+        }
+        if let Some(name) = reopen {
+            let (folder, name) = if s.name() == new_name {
+                (&new_folder, name.replacen(&old_name, &new_name, 1))
+            } else {
+                (&old_folder, name)
+            };
+            let path = folder.join(name);
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(f) => s.audio = Some((path, f)),
+                Err(e) => log::error!("Could not reopen {}: {e}", path.display()),
+            }
+        }
+        result
     }
 
     /// Updates lines already written in this session after a speaker was named (transcript and answers file).
     pub fn rename(&self, old_label: &str, new_label: &str) -> std::io::Result<()> {
-        let inner = self.inner.lock().unwrap();
-        for path in [inner.0.clone(), answers_path(&inner.0)] {
+        let s = self.inner.lock().unwrap(); // no folder rename in between
+        let path = self.path_of(&s);
+        for path in [path.clone(), answers_path(&path)] {
             if path.exists() {
                 let text = std::fs::read_to_string(&path)?;
                 std::fs::write(&path, text.replace(&format!("] [{old_label}] "), &format!("] [{new_label}] ")))?;
@@ -119,21 +446,65 @@ impl TranscriptWriter {
 
     /// Records a Claude question and answer in `<transcript>_answers.md`, next to the transcript.
     pub fn append_answer(&self, time: &str, label: &str, question: &str, model: &str, seconds: f32, answer: &str) {
-        let inner = self.inner.lock().unwrap();
-        let path = answers_path(&inner.0);
+        let mut s = self.inner.lock().unwrap();
+        let transcript = match self.create(&mut s) {
+            Ok(p) => p,
+            Err(e) => {
+                log::error!("Could not create the transcript folder: {e}");
+                return;
+            }
+        };
+        let path = answers_path(&transcript);
         let new = !path.exists();
-        let stem = inner.0.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = transcript.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let header = if new { format!("# Claude questions and answers ({stem})\n\n") } else { String::new() };
         let entry = format!("{header}## [{time}] [{label}] {question}\n\n*{model}, {seconds:.1} s*\n\n{}\n\n", answer.trim());
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+        let result = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
             .and_then(|mut f| f.write_all(entry.as_bytes()));
         if let Err(e) = result {
             log::error!("Could not write {}: {e}", path.display());
         }
     }
+}
+
+fn header(s: &WriterState) -> String {
+    let started = s
+        .stamp
+        .as_deref()
+        .and_then(|st| chrono::NaiveDateTime::parse_from_str(st, "%Y-%m-%d_%H-%M-%S").ok())
+        .map_or_else(|| Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), |t| t.format("%Y-%m-%d %H:%M:%S").to_string());
+    let app = if s.suffix.is_empty() { String::new() } else { format!(" ({})", s.suffix) };
+    let tag = if s.tag.is_empty() { String::new() } else { format!(" – {}", s.tag) };
+    format!("# Transcript started {started}{app}{tag}\n")
+}
+
+/// Renames the session folder, then every file in it that starts with the old name (transcript, answers,
+/// summary, audio). Rolls everything back if a file can't be renamed.
+fn rename_session(old_folder: &std::path::Path, new_folder: &std::path::Path, old: &str, new: &str) -> std::io::Result<()> {
+    std::fs::rename(old_folder, new_folder)?;
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let result = (|| {
+        for entry in std::fs::read_dir(new_folder)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix(old) {
+                let to = new_folder.join(format!("{new}{rest}"));
+                std::fs::rename(entry.path(), &to)?;
+                done.push((entry.path(), to));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (from, to) in done.iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+        let _ = std::fs::rename(new_folder, old_folder);
+    }
+    result
 }
 
 fn answers_path(transcript: &std::path::Path) -> PathBuf {
@@ -167,7 +538,14 @@ struct Transcriber {
     finalized: HashMap<Source, u64>,
     language: HashMap<Source, String>,
     since_detect: HashMap<Source, i64>,
+    /// The end of what was just said per source, passed to Whisper as context.
+    previous: HashMap<Source, (String, DateTime<Local>)>,
+    mic_level: MicLevel,
 }
+
+/// Previous text older than this is not used as context.
+const PREVIOUS_MAX_AGE_S: i64 = 30;
+const PREVIOUS_CHARS: usize = 200;
 
 pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
     let (model_name, threads, beam) = core.whisper_settings();
@@ -210,6 +588,8 @@ pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
         finalized: HashMap::new(),
         language: HashMap::new(),
         since_detect: HashMap::new(),
+        previous: HashMap::new(),
+        mic_level: MicLevel::default(),
     };
     while !(core.stop.load(Ordering::Relaxed) && input.is_empty()) {
         let first = match input.recv_timeout(Duration::from_millis(100)) {
@@ -238,22 +618,47 @@ pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
 }
 
 impl Transcriber {
-    fn transcribe(&mut self, audio: &[f32], language: Option<&str>, fast: bool) -> (Vec<Part>, Option<String>) {
+    /// Returns the cleaned parts, the detected language and whether a repetition loop was cut.
+    fn transcribe(&mut self, audio: &[f32], language: Option<&str>, fast: bool, prompt: &Prompt) -> (Vec<Part>, Option<String>, bool) {
         let result = match self.fast_model.as_mut().filter(|_| fast) {
-            Some(m) => m.transcribe(audio, language),
-            None => self.model.transcribe(audio, language),
+            Some(m) => m.transcribe(audio, language, prompt),
+            None => self.model.transcribe(audio, language, prompt),
         };
         match result {
-            Ok((mut parts, detected)) => {
-                parts.retain(|p| !is_annotation(&p.2));
-                let joined = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
-                if HALLUCINATIONS.contains(&joined.as_str()) { (Vec::new(), detected) } else { (parts, detected) }
+            Ok((parts, detected)) => {
+                let (parts, shortened) = clean_parts(parts);
+                (parts, detected, shortened)
             }
             Err(e) => {
                 log::error!("Transcription failed: {e:#}");
-                (Vec::new(), None)
+                (Vec::new(), None, false)
             }
         }
+    }
+
+    /// Vocabulary from the settings and, if switched on, the recent text of the same source.
+    fn prompt(&self, source: Source, at: DateTime<Local>) -> Prompt {
+        let (vocabulary, use_previous) = {
+            let c = self.core.cfg.lock().unwrap();
+            (c.str("whisper", "vocabulary"), c.bool("whisper", "use_previous_text"))
+        };
+        let previous = match self.previous.get(&source) {
+            Some((text, when)) if use_previous && (at - *when).num_seconds() < PREVIOUS_MAX_AGE_S => text.clone(),
+            _ => String::new(),
+        };
+        Prompt { vocabulary, previous }
+    }
+
+    fn remember(&mut self, source: Source, text: &str, end: DateTime<Local>, shortened: bool) {
+        if shortened {
+            self.previous.remove(&source); // don't feed a loop back in
+            return;
+        }
+        let joined = match self.previous.get(&source) {
+            Some((old, when)) if (end - *when).num_seconds() < PREVIOUS_MAX_AGE_S => format!("{old} {text}"),
+            _ => text.to_string(),
+        };
+        self.previous.insert(source, (tail(&joined, PREVIOUS_CHARS), end));
     }
 
     /// Falls back to the fast 'base' model while transcription lags far behind the speech.
@@ -287,7 +692,8 @@ impl Transcriber {
 
     fn preview(&mut self, chunk: &Chunk) {
         let language = self.configured_language().or_else(|| self.language.get(&chunk.source).cloned());
-        let (parts, _) = self.transcribe(&chunk.audio, language.as_deref(), false);
+        let prompt = self.prompt(chunk.source, chunk.start);
+        let (parts, _, _) = self.transcribe(&chunk.audio, language.as_deref(), false, &prompt);
         let text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
         // The final version may have arrived while this preview was being computed.
         if !text.is_empty() && chunk.chunk_id > self.finalized.get(&chunk.source).copied().unwrap_or(0) {
@@ -318,7 +724,27 @@ impl Transcriber {
             *self.since_detect.get_mut(&chunk.source).unwrap() += 1;
         }
         let fast = self.pick_fast(&chunk);
-        let (parts, detected) = self.transcribe(&chunk.audio, language.as_deref(), fast);
+        // A quiet mic chunk while the call is talking is headset leakage or room noise, which Whisper turns
+        // into invented sentences: skip it (also saves the GPU time).
+        let mut mic_level = None;
+        if chunk.source == Source::Me {
+            let level = speech_level(&chunk.audio);
+            let secs = (chunk.end() - chunk.start).as_seconds_f64().max(0.01);
+            let overlap = self.core.them_activity.overlap(chunk.start, chunk.end()) / secs;
+            let ratio = self.core.cfg.lock().unwrap().f64("output", "mic_leak_ratio");
+            if self.mic_level.is_leak(level, overlap, ratio) {
+                log::debug!(
+                    "Skipped quiet mic chunk during call audio ({secs:.1} s, level {level:.4}, usual {:.4})",
+                    self.mic_level.median().unwrap_or(0.0)
+                );
+                return;
+            }
+            if overlap < 0.2 {
+                mic_level = Some(level); // counted as the user's level only if it turns out to be speech
+            }
+        }
+        let prompt = self.prompt(chunk.source, chunk.start);
+        let (parts, detected, shortened) = self.transcribe(&chunk.audio, language.as_deref(), fast, &prompt);
         if language.is_none() && configured.is_none() {
             if let Some(d) = detected {
                 self.language.insert(chunk.source, d);
@@ -328,7 +754,11 @@ impl Transcriber {
         if parts.is_empty() {
             return;
         }
+        if let Some(level) = mic_level {
+            self.mic_level.add(level);
+        }
         let text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
+        self.remember(chunk.source, &text, chunk.end(), shortened);
         let echo_dedupe = self.core.cfg.lock().unwrap().bool("output", "echo_dedupe");
         if chunk.source == Source::Them {
             if self.recent_them.len() == 20 {
@@ -350,17 +780,20 @@ impl Transcriber {
 
         // A chunk can hold several voices when people talk without a pause, so identify each
         // sentence segment on its own and start a new line whenever the voice changes.
-        let mut whos: Vec<Option<(String, String)>> = parts
-            .iter()
-            .map(|(start, end, _)| {
-                let a = ((*start * RATE as f32) as usize).min(chunk.audio.len());
-                let b = ((*end * RATE as f32) as usize).clamp(a, chunk.audio.len());
-                speakers.identify(&chunk.audio[a..b], chunk.source).unwrap_or_else(|e| {
-                    log::error!("Speaker identification failed: {e:#}");
-                    None
-                })
-            })
-            .collect();
+        // Consecutive short sentences are recognised together (one voiceprint), long ones on their own.
+        let min_seconds = self.core.cfg.lock().unwrap().f64("speakers", "min_seconds") as f32;
+        let mut whos: Vec<Option<(String, String)>> = vec![None; parts.len()];
+        for group in voice_groups(&parts, min_seconds) {
+            let a = ((parts[group.start].0 * RATE as f32) as usize).min(chunk.audio.len());
+            let b = ((parts[group.end - 1].1 * RATE as f32) as usize).clamp(a, chunk.audio.len());
+            let who = speakers.identify(&chunk.audio[a..b], chunk.source).unwrap_or_else(|e| {
+                log::error!("Speaker identification failed: {e:#}");
+                None
+            });
+            for w in &mut whos[group] {
+                *w = who.clone();
+            }
+        }
         // An unclear short sentence ("Thanks.", "Great.") usually opens the next speaker's turn,
         // so take the following sentence's voice, else the previous one, else whoever spoke last.
         let fallback = (chunk.source.id().to_string(), chunk.source.label().to_string());
@@ -373,6 +806,7 @@ impl Transcriber {
                 );
             }
         }
+        core.apply_merges(speakers.take_merges());
         let mut turns: Vec<(f32, String, String, Vec<&str>)> = Vec::new();
         for ((start, _, seg_text), who) in parts.iter().zip(whos) {
             let (id, label) = who.unwrap();
@@ -406,12 +840,12 @@ mod tests {
     fn each_transcript_gets_its_own_folder() {
         let dir = std::env::temp_dir().join(format!("transcribe-writer-test-{}", std::process::id()));
         let w = TranscriptWriter::new(dir.clone());
+        assert!(!w.path().parent().unwrap().exists(), "nothing is created before the first line");
+        w.append("[10:00:00] [Hanna] Hello");
         let first = w.path();
         let folder = first.parent().unwrap().to_path_buf();
         assert_eq!(folder.parent().unwrap(), dir);
         assert_eq!(folder.file_name().unwrap(), first.file_stem().unwrap());
-        assert!(!folder.exists(), "nothing is created before the first line");
-        w.append("[10:00:00] [Hanna] Hello");
         assert!(first.exists());
         assert_eq!(w.folder().unwrap(), folder);
         std::thread::sleep(std::time::Duration::from_millis(1100)); // names are per second
@@ -419,6 +853,119 @@ mod tests {
         assert_ne!(w.path().parent(), first.parent());
         assert!(w.path().to_string_lossy().ends_with("_Teams.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_name_before_the_first_line_names_the_folder() {
+        let dir = std::env::temp_dir().join(format!("transcribe-tag-early-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        w.set_tag("HSBC review").unwrap();
+        w.new_file("Teams"); // nothing written yet: the name carries over to the call's transcript
+        w.append("[10:00:00] [Hanna] Hello");
+        let path = w.path();
+        assert!(path.to_string_lossy().ends_with("_Teams_HSBC-review.txt"), "{}", path.display());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().next().unwrap().ends_with("(Teams) – HSBC-review"), "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        w.new_file("");
+        assert_eq!(w.tag(), "", "a written transcript keeps its name, the next one starts without");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_waits_for_the_first_line() {
+        let dir = std::env::temp_dir().join(format!("transcribe-audio-wait-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        let generation = w.generation();
+        assert!(!w.write_audio(generation, b"abc").unwrap(), "no line yet: nothing on disk");
+        assert!(!dir.read_dir().unwrap().any(|_| true));
+        w.append("[10:00:00] [Hanna] Hello");
+        assert!(w.write_audio(generation, b"abc").unwrap());
+        assert!(w.write_audio(generation + 1, b"x").unwrap(), "an open file keeps taking bytes");
+        w.close_audio(b"");
+        assert!(w.path().with_extension("mp3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_name_renames_folder_files_and_open_audio() {
+        let dir = std::env::temp_dir().join(format!("transcribe-tag-late-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        w.append("[10:00:00] [Hanna] Hello");
+        w.append_answer("10:00:00", "Hanna", "Why?", "haiku", 1.0, "Because.");
+        let generation = w.generation();
+        assert!(w.write_audio(generation, b"abc").unwrap());
+        let old = w.path();
+        w.set_tag("HSBC").unwrap();
+        let new = w.path();
+        assert!(!old.parent().unwrap().exists());
+        assert!(new.to_string_lossy().ends_with("_HSBC.txt"));
+        assert!(new.exists());
+        assert!(super::answers_path(&new).exists());
+        assert!(w.write_audio(generation, b"def").unwrap()); // the reopened MP3 keeps growing
+        w.close_audio(b"!");
+        assert_eq!(std::fs::read(new.with_extension("mp3")).unwrap(), b"abcdef!");
+        assert!(std::fs::read_to_string(&new).unwrap().starts_with("# Transcript started"));
+        assert!(std::fs::read_to_string(&new).unwrap().lines().next().unwrap().ends_with("– HSBC"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repetition_loops_are_cut() {
+        use super::collapse_repeats;
+        let loop_text = format!("Correct. Yes. No, no, but, {}", "but, ".repeat(200));
+        let (t, changed) = collapse_repeats(&loop_text);
+        assert!(changed);
+        assert_eq!(t, "Correct. Yes. No, no, but,");
+        let thanks = format!("Okay. {}", "Thank you. ".repeat(30));
+        assert_eq!(collapse_repeats(&thanks).0, "Okay. Thank you.");
+        for normal in ["No, no, no, that is wrong.", "Yes, yes. I agree.", "very very good", "one two one two"] {
+            assert_eq!(collapse_repeats(normal), (normal.to_string(), false), "{normal}");
+        }
+        let parts: Vec<crate::whisper::Part> = (0..10).map(|i| (i as f32, i as f32 + 1.0, "Thank you.".to_string())).collect();
+        let (kept, _) = super::clean_parts(parts);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1, 10.0);
+    }
+
+    #[test]
+    fn repetitive_text_compresses_too_well() {
+        use super::compression_ratio;
+        assert!(compression_ratio("Okay, so where on the SOI management I'll explain how does it happen.") < 2.4);
+        assert!(compression_ratio(&"I think that is right. ".repeat(12)) > 2.4);
+        let parts = vec![(0.0, 2.0, "We start on Monday.".to_string()), (2.0, 9.0, "I think that is right. I think that is fine. ".repeat(6))];
+        let (kept, shortened) = super::clean_parts(parts);
+        assert_eq!(kept.len(), 1);
+        assert!(shortened);
+    }
+
+    #[test]
+    fn short_sentences_share_a_voiceprint() {
+        let p = |a: f32, b: f32| (a, b, String::new());
+        // long, short, short (together 1.6 s), long, short at the end
+        let parts = vec![p(0.0, 3.0), p(3.0, 3.8), p(3.8, 4.6), p(4.6, 8.0), p(8.0, 8.5)];
+        let groups = super::voice_groups(&parts, 1.5);
+        assert_eq!(groups, vec![0..1, 1..3, 3..4, 4..5]);
+    }
+
+    #[test]
+    fn quiet_mic_during_call_audio_is_leakage() {
+        let mut m = super::MicLevel::default();
+        assert!(!m.is_leak(0.001, 1.0, 0.3), "no baseline yet: keep");
+        for _ in 0..10 {
+            m.add(0.1);
+        }
+        assert!(m.is_leak(0.02, 0.8, 0.3), "quiet while the call talks");
+        assert!(!m.is_leak(0.08, 0.8, 0.3), "the user talking over the call");
+        assert!(!m.is_leak(0.02, 0.1, 0.3), "quiet but nobody else talking");
+        assert!(!m.is_leak(0.02, 0.8, 0.0), "switched off");
+    }
+
+    #[test]
+    fn previous_text_keeps_the_end() {
+        let t = super::tail("one two three four five six", 12);
+        assert_eq!(t, "five six");
+        assert_eq!(super::tail("short", 200), "short");
     }
 
     #[test]

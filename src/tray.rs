@@ -41,7 +41,7 @@ pub struct Tray {
     pause: MenuItem,
     calls_only: CheckMenuItem,
     summarize: MenuItem,
-    last: Option<(State, String, bool, bool, bool)>,
+    last: Option<(State, String, &'static str, bool, bool)>,
 }
 
 fn state_color(state: State) -> [u8; 3] {
@@ -135,7 +135,7 @@ impl Tray {
             Some(e) => format!("{} · {}", core.status(), e.label),
             None => core.status(),
         };
-        let paused = core.manual_pause.load(std::sync::atomic::Ordering::Relaxed);
+        let paused = core.pause_label();
         let calls_only = core.calls_only.load(std::sync::atomic::Ordering::Relaxed);
         let claude = core.cfg.lock().unwrap().bool("summary", "enabled");
         let now = (state, status.clone(), paused, calls_only, claude);
@@ -148,7 +148,7 @@ impl Tray {
         let tip: String = format!("Verba: {status}").chars().take(127).collect();
         ICON.with(|i| i.borrow().as_ref().map(|t| t.set_tooltip(Some(tip))));
         self.status.set_text(&status);
-        self.pause.set_text(if paused { "Resume" } else { "Pause" });
+        self.pause.set_text(paused);
         self.calls_only.set_checked(calls_only);
         self.summarize.set_enabled(claude);
         self.last = Some(now);

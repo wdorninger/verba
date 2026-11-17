@@ -89,9 +89,63 @@ pub fn ensure(file_name: &str, url: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A model that is only published inside a `.tar.bz2` archive: downloads the archive once, extracts
+/// `member` (path inside the archive) to `file_name` and deletes the archive.
+pub fn ensure_from_archive(file_name: &str, archive_name: &str, url: &str, member: &str) -> Result<PathBuf> {
+    let path = crate::config::model_dir().join(file_name);
+    if path.exists() {
+        return Ok(path);
+    }
+    let archive = ensure(archive_name, url)?;
+    extract(&archive, member, &path)?;
+    let _ = std::fs::remove_file(&archive);
+    Ok(path)
+}
+
+fn extract(archive: &Path, member: &str, to: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let mut tar = tar::Archive::new(bzip2::read::BzDecoder::new(std::io::BufReader::new(file)));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.to_string_lossy().replace('\\', "/") == member {
+            prepare(to)?;
+            let tmp = to.with_extension("part");
+            std::io::copy(&mut entry, &mut std::fs::File::create(&tmp)?)?;
+            std::fs::rename(&tmp, to)?;
+            log::info!("Extracted {member}");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("{member} not found in {}", archive.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_one_member_from_a_tar_bz2() {
+        let base = std::env::temp_dir().join(format!("transcribe-archive-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("m.tar.bz2");
+        {
+            let enc = bzip2::write::BzEncoder::new(std::fs::File::create(&archive).unwrap(), bzip2::Compression::fast());
+            let mut b = tar::Builder::new(enc);
+            for (name, data) in [("pkg/README", &b"readme"[..]), ("pkg/model.onnx", &b"weights"[..])] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, name, data).unwrap();
+            }
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let out = base.join("sub").join("model.onnx");
+        extract(&archive, "pkg/model.onnx", &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"weights");
+        assert!(extract(&archive, "pkg/missing", &out).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn prepare_creates_nested_model_folders() {
