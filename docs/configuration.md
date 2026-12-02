@@ -93,7 +93,7 @@ Controls how audio is cut into chunks for recognition.
 |---|---|---|
 | `enabled` | `true` | Tell voices apart |
 | `sources` | `["them", "me"]` | `"them"` = call participants, `"me"` = people in the room on your microphone |
-| `threshold` | `0.75` | Higher is stricter: one person may be split in two (fix by giving both the same name). Lower may merge different people, which cannot be undone. |
+| `threshold` | `0.84` | Higher is stricter: one person may be split in two (fix by giving both the same name). Lower may merge different people, which cannot be undone. On call audio two different people typically score 0.67–0.78 and the same person 0.84–0.95, so values below 0.8 mix people up. The old default 0.75 is replaced by 0.84 once. |
 | `min_seconds` | `1.5` | Shorter sentences never create a new speaker; consecutive short sentences are recognised together |
 | `model` | `"wespeaker_en_voxceleb_resnet34_LM.onnx"` | Voice model from the sherpa-onnx `speaker-recongition-models` release (e.g. `nemo_en_titanet_large.onnx`). Changing it sets the named voices aside (`speakers.<model>.json`) until you switch back. |
 | `threads` | `2` | CPU threads for voiceprints |

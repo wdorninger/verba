@@ -43,7 +43,7 @@ mic_leak_ratio = 0.3 # skip mic chunks while the call is talking when quieter th
 [speakers]
 enabled = true            # tell voices apart; click a name in the live window to rename
 sources = ["them", "me"]  # "them" = call participants, "me" = people in the room on your mic
-threshold = 0.75     # higher = stricter (one person may split in two -> fix by giving both the same name),
+threshold = 0.84     # higher = stricter (one person may split in two -> fix by giving both the same name),
                      # lower = different people may be merged (can't be undone)
 min_seconds = 1.5    # shorter sentences never create a new speaker
 model = "wespeaker_en_voxceleb_resnet34_LM.onnx"  # voice model (sherpa-onnx "speaker-recongition-models" release);

@@ -14,9 +14,9 @@ use sherpa_onnx::{
 };
 
 use crate::retranscribe::{Job, Segment, SpeechParams, decode, timestamp};
-use crate::transcriber::{Edit, read_edits};
+use crate::writer::{Edit, read_edits};
 use crate::segmenter::{RATE, Source};
-use crate::speakers::Embedder;
+use crate::speakers::{Embedder, NamedVoice};
 
 const SEGMENTATION_FILE: &str = "pyannote-segmentation-3-0.onnx";
 const SEGMENTATION_ARCHIVE: &str = "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
@@ -38,8 +38,7 @@ pub struct FinalJob {
     pub language: String,
     pub vocabulary: String,
     pub voice_model: String,
-    /// Named voices: (name, voiceprint, source).
-    pub named: Vec<(String, Vec<f32>, Option<Source>)>,
+    pub named: Vec<NamedVoice>,
     pub voice_threshold: f32,
     /// sherpa-onnx clustering threshold: larger = fewer speakers.
     pub cluster_threshold: f32,
@@ -165,18 +164,58 @@ fn voiceprint(embedder: &Embedder, audio: &[f32], stretches: &[(f64, f64)]) -> O
 }
 
 /// The named voice (of `source`) a voiceprint belongs to, if any.
-pub fn named_match(emb: &[f32], named: &[(String, Vec<f32>, Option<Source>)], source: Source, threshold: f32) -> Option<String> {
+pub fn named_match(emb: &[f32], named: &[NamedVoice], source: Source, threshold: f32) -> Option<String> {
+    named_scores(emb, named, source, threshold).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| named[i].name.clone())
+}
+
+/// (index, score) of the named voices of `source` close enough to a voiceprint.
+fn named_scores<'a>(emb: &'a [f32], named: &'a [NamedVoice], source: Source, threshold: f32) -> impl Iterator<Item = (usize, f32)> + 'a {
     named
         .iter()
-        .filter(|(_, _, s)| s.is_none_or(|s| s == source))
-        .map(|(n, c, _)| (n, c.iter().zip(emb).map(|(x, y)| x * y).sum::<f32>()))
-        .filter(|(_, score)| *score >= threshold - NAMED_MARGIN)
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(n, _)| n.clone())
+        .enumerate()
+        .filter(move |(_, n)| n.source.is_none_or(|s| s == source))
+        .map(move |(i, n)| (i, n.voiceprint.iter().zip(emb).map(|(x, y)| x * y).sum::<f32>()))
+        .filter(move |(_, score)| *score >= threshold - NAMED_MARGIN)
+}
+
+/// Names for the clusters of one channel, in order of appearance: each named voice goes to at most one cluster
+/// (the closest pairs first), then the name most live lines of a cluster had if no other cluster has it yet,
+/// else "Voice A", "B", … So two different people never get the same name.
+fn name_clusters(prints: &[Option<Vec<f32>>], majority: &[Option<String>], named: &[NamedVoice], source: Source, threshold: f32) -> Vec<String> {
+    let mut names: Vec<Option<String>> = vec![None; prints.len()];
+    let mut pairs: Vec<(usize, usize, f32)> = prints
+        .iter()
+        .enumerate()
+        .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
+        .flat_map(|(k, p)| named_scores(p, named, source, threshold).map(move |(n, s)| (k, n, s)).collect::<Vec<_>>())
+        .collect();
+    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut used = vec![false; named.len()];
+    for (k, n, _) in pairs {
+        if names[k].is_none() && !used[n] {
+            names[k] = Some(named[n].name.clone());
+            used[n] = true;
+        }
+    }
+    let mut letters = 0u8;
+    for k in 0..names.len() {
+        if names[k].is_some() {
+            continue;
+        }
+        let taken = |l: &String| names.iter().flatten().any(|n| n.eq_ignore_ascii_case(l));
+        names[k] = Some(match majority[k].clone().filter(|l| !taken(l)) {
+            Some(l) => l,
+            None => {
+                letters += 1;
+                format!("Voice {}", (b'A' + letters - 1) as char)
+            }
+        });
+    }
+    names.into_iter().flatten().collect()
 }
 
 /// The cluster covering most of `a..b`, else the nearest one.
-fn cluster_at(clusters: &[(f64, f64, usize)], a: f64, b: f64) -> Option<usize> {
+pub(crate) fn cluster_at(clusters: &[(f64, f64, usize)], a: f64, b: f64) -> Option<usize> {
     let overlap = |c: &(f64, f64, usize)| (c.1.min(b) - c.0.max(a)).max(0.0);
     let best = clusters.iter().max_by(|x, y| overlap(x).total_cmp(&overlap(y)))?;
     if overlap(best) > 0.0 {
@@ -202,7 +241,7 @@ pub fn join_lines(labelled: &[(f64, f64, String, String)]) -> Vec<(f64, String, 
     lines.into_iter().map(|(a, _, l, t)| (a, l, t)).collect()
 }
 
-fn diarize(audio: &[f32], voice_model: &str, threshold: f32) -> Result<Vec<(f64, f64, usize)>> {
+pub(crate) fn diarize(audio: &[f32], voice_model: &str, threshold: f32) -> Result<Vec<(f64, f64, usize)>> {
     let segmentation = crate::models::ensure_from_archive(SEGMENTATION_FILE, SEGMENTATION_ARCHIVE, SEGMENTATION_URL, SEGMENTATION_MEMBER)?;
     let embedding = crate::speakers::model_path(voice_model)?;
     let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as i32).unwrap_or(2);
@@ -258,6 +297,7 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         language: job.language.clone(),
         vocabulary: job.vocabulary.clone(),
         int8: job.int8,
+        use_previous: true,
     };
     let mut text_progress = |t: &str, f: f32| progress(t, f * 0.85);
     // Diarization only needs the audio: with Whisper on the GPU it can run on the CPU at the same time.
@@ -314,17 +354,12 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
                     }
                 }
             }
+            let stretches_of = |k: usize| clusters.iter().filter(|x| x.2 == k).map(|x| (x.0, x.1)).collect::<Vec<(f64, f64)>>();
+            let prints: Vec<Option<Vec<f32>>> = order.iter().map(|&k| voiceprint(&embedder, &channels[c], &stretches_of(k))).collect();
+            let majority: Vec<Option<String>> = order.iter().map(|&k| majority_label(&stretches_of(k), &live, &timeline, duration)).collect();
             let mut names = vec![String::new(); count];
-            let mut used_letters = 0u8;
-            for &k in &order {
-                let stretches: Vec<(f64, f64)> = clusters.iter().filter(|x| x.2 == k).map(|x| (x.0, x.1)).collect();
-                names[k] = voiceprint(&embedder, &channels[c], &stretches)
-                    .and_then(|e| named_match(&e, &job.named, *source, job.voice_threshold))
-                    .or_else(|| majority_label(&stretches, &live, &timeline, duration))
-                    .unwrap_or_else(|| {
-                        used_letters += 1;
-                        format!("Voice {}", (b'A' + used_letters - 1) as char)
-                    });
+            for (&k, name) in order.iter().zip(name_clusters(&prints, &majority, &job.named, *source, job.voice_threshold)) {
+                names[k] = name;
             }
             let mut distinct: Vec<&String> = order.iter().map(|&k| &names[k]).collect();
             distinct.dedup();
@@ -402,6 +437,21 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
 mod tests {
     use super::*;
 
+    fn voice(name: &str, print: &[f32], source: Option<Source>) -> NamedVoice {
+        NamedVoice { name: name.into(), voiceprint: print.to_vec(), source }
+    }
+
+    #[test]
+    fn a_name_goes_to_one_cluster_only() {
+        let named = vec![voice("Hanna", &[1.0, 0.0, 0.0], Some(Source::Them))];
+        // Both clusters are close to Hanna; the closer one gets the name, the other its live label or a letter.
+        let prints = vec![Some(vec![0.75, 0.66, 0.0]), Some(vec![0.9, 0.0, 0.44])];
+        let majority = vec![Some("Hanna".to_string()), Some("Speaker 3".to_string())];
+        assert_eq!(name_clusters(&prints, &majority, &named, Source::Them, 0.75), ["Voice A", "Hanna"]);
+        let majority = vec![Some("Speaker 3".to_string()), None];
+        assert_eq!(name_clusters(&prints, &majority, &named, Source::Them, 0.75), ["Speaker 3", "Hanna"]);
+    }
+
     #[test]
     fn timeline_maps_both_ways_across_a_pause() {
         let t = Timeline::parse("# channels: me them\n0.000\t2026-11-17T10:00:00.000\n60.000\t2026-11-17T10:05:00.000\n");
@@ -416,7 +466,7 @@ mod tests {
 
     #[test]
     fn clusters_get_named_voices_and_lines_are_joined() {
-        let named = vec![("Hanna".to_string(), vec![1.0, 0.0], Some(Source::Them)), ("Me-voice".to_string(), vec![0.0, 1.0], Some(Source::Me))];
+        let named = vec![voice("Hanna", &[1.0, 0.0], Some(Source::Them)), voice("Me-voice", &[0.0, 1.0], Some(Source::Me))];
         assert_eq!(named_match(&[0.72, 0.69], &named, Source::Them, 0.75).as_deref(), Some("Hanna"));
         assert_eq!(named_match(&[0.0, 1.0], &named, Source::Them, 0.75), None, "mic voices are not call voices");
         let clusters = vec![(0.0, 5.0, 0), (5.0, 9.0, 1)];

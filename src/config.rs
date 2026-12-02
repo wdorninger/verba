@@ -71,7 +71,24 @@ impl Config {
             Ok(Err(e)) => log::error!("config.toml is not valid TOML, using defaults: {e}"),
             Err(e) => log::warn!("Could not read config.toml: {e}"),
         }
-        Config { table }
+        let mut cfg = Config { table };
+        cfg.migrate();
+        cfg
+    }
+
+    /// Old defaults that turned out wrong are replaced once in config.toml (a value the user chose is kept).
+    fn migrate(&mut self) {
+        // 0.75 let different people's voices match on call audio (measured: they score 0.67–0.78 typically).
+        if self.get("speakers", "threshold").and_then(Value::as_float) == Some(0.75) {
+            let new = Value::Float(0.84);
+            log::info!("[speakers] threshold: old default 0.75 replaced by 0.84");
+            if let Err(e) = save_setting("speakers", "threshold", &new) {
+                log::warn!("Could not update config.toml: {e:#}");
+            }
+            if let Some(Value::Table(t)) = self.table.get_mut("speakers") {
+                t.insert("threshold".into(), new);
+            }
+        }
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&Value> {

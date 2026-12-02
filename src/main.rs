@@ -22,12 +22,15 @@ mod retranscribe;
 mod screenshots;
 mod segmenter;
 mod speakers;
+mod textfilter;
 mod theme;
 mod toast;
 mod transcriber;
 mod tray;
 mod ui;
+mod voiceeval;
 mod whisper;
+mod writer;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -113,6 +116,8 @@ fn transcribe_file(args: &[String], path: &str) -> anyhow::Result<()> {
         language: arg(args, "--language").map_or_else(|| cfg.str("whisper", "language"), str::to_string),
         vocabulary: arg(args, "--vocabulary").map_or_else(|| cfg.str("whisper", "vocabulary"), str::to_string),
         int8: int8_flag(args, &cfg),
+        // --no-previous: without the previous text as context (to compare).
+        use_previous: !args.iter().any(|a| a == "--no-previous") && cfg.bool("whisper", "use_previous_text"),
     };
     let speech = retranscribe::SpeechParams {
         silence_seconds: cfg.f64("segmenter", "silence_seconds"),
@@ -187,7 +192,7 @@ fn final_file(args: &[String], path: &str) -> anyhow::Result<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let console = args.iter().any(|a| a == "--console" || a == "--transcribe" || a == "--final");
+    let console = args.iter().any(|a| a == "--console" || a == "--transcribe" || a == "--final" || a == "--voices");
     if console {
         attach_console();
     }
@@ -200,6 +205,12 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--final") {
         if let Err(e) = final_file(&args, args.get(i + 1).map(String::as_str).unwrap_or("")) {
+            println!("error: {e:#}");
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--voices") {
+        if let Err(e) = voiceeval::run(&args, args.get(i + 1).map(String::as_str).unwrap_or("")) {
             println!("error: {e:#}");
         }
         return;

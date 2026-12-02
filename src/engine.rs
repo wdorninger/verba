@@ -88,10 +88,10 @@ impl Engine {
         matches!(self, Engine::Gpu { .. })
     }
 
-    /// Returns the cleaned sentence segments (`transcriber::clean_parts`), the language when known, and whether
+    /// Returns the cleaned sentence segments (`textfilter::clean_parts`), the language when known, and whether
     /// a repetition loop was cut.
     pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &Prompt) -> Result<(Vec<Part>, Option<String>, bool)> {
-        use crate::transcriber::clean_parts;
+        use crate::textfilter::clean_parts;
         match self {
             Engine::Cpu(w) => {
                 let (parts, language) = w.transcribe(audio, language, prompt)?;

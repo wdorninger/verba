@@ -169,7 +169,7 @@ pub struct OpenVinoWhisper {
 }
 // No token limit here: OpenVINO GenAI 2026.4 ignored max_new_tokens and max_length from the C API (set on
 // the config from ..._get_generation_config, or in a JSON for ..._create_from_json; tested 2026-11-17), so
-// repetition loops are cut afterwards (transcriber::clean_parts).
+// repetition loops are cut afterwards (textfilter::clean_parts).
 
 // The pipeline is only ever used from the transcriber thread.
 unsafe impl Send for OpenVinoWhisper {}

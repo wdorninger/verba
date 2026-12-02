@@ -15,7 +15,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::engine::Engine;
 use crate::segmenter::RATE;
-use crate::transcriber::clean_name;
+use crate::writer::clean_name;
 use crate::whisper::Prompt;
 
 /// Decodes an MP3 or WAV file into one 16 kHz f32 Vec per channel.
@@ -136,6 +136,8 @@ pub struct Job {
     pub vocabulary: String,
     /// GPU: prefer OpenVINO's int8 model (`[experimental] int8_models`).
     pub int8: bool,
+    /// Give Whisper the end of the channel's previous text as context (`[whisper] use_previous_text`).
+    pub use_previous: bool,
 }
 
 pub fn timestamp(seconds: f64) -> String {
@@ -179,7 +181,7 @@ pub fn transcribe_channels(
         let mut previous_end = 0usize;
         for &(a, b) in ranges {
             progress(&format!("transcribing ({})", labels[c]), done as f32 / speech_total.max(1) as f32);
-            if a.saturating_sub(previous_end) > 30 * RATE {
+            if !job.use_previous || a.saturating_sub(previous_end) > 30 * RATE {
                 previous.clear();
             }
             let prompt = Prompt { vocabulary: job.vocabulary.clone(), previous: previous.clone() };

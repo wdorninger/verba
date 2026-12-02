@@ -41,6 +41,7 @@ also while recording. A new transcript starts without a name.
 
 **Bottom row**: the **Claude** switch, *Answer questions*, *Summarize*, *New transcript*, *Copy all* and *Clear*.
 *New transcript* starts a new file and folder and clears both the window and the context used for answers.
+Recording stops and the button shows *Start* again, so you can name the new session before it begins.
 
 Light and dark mode follow Windows unless `[ui] theme` is set.
 
@@ -102,8 +103,9 @@ Voices are told apart automatically and labelled *Speaker 1*, *Speaker 2* and so
   line in the window, in the transcript file and in the answers context changes, and every later line of that
   voice uses the new name, including in later sessions.
 - **One line only**: click a name, type a name and click *This line*. Only that paragraph gets the name (in the
-  window, the transcript file and the answers context); the voice keeps its name and its voiceprint is not
-  changed. Typing a known name gives the line to that speaker. Lines without voice recognition (*Me*, *Them*)
+  window, the transcript file and the answers context); the voice it was taken for keeps its name. Typing a
+  known name gives the line to that speaker, and that voice learns from the line, so it is recognised better
+  from then on. Lines without voice recognition (*Me*, *Them*)
   offer only this.
 - **Merge**: give two voices the same name. This is the fix when one person has been split into two speakers.
 - **Forget**: Settings → *Voices* lists the known voices. *Forget* (click twice) deletes one voiceprint and
@@ -113,10 +115,11 @@ Named voices are stored in `speakers.json`. The file contains voiceprints of rea
 
 Recognition strictness is set with `[speakers] threshold`; see [Configuration](configuration.md#speakers).
 Voices heard on the microphone and through the speakers are kept apart, so a call participant is never
-labelled with the name of someone in the room (or yours). Sentences that sound only slightly different from a
-known voice stay with that voice instead of starting a new "Speaker N", the person who was just talking keeps
-the turn when it is a close call, and two "Speaker N" that turn out to be the same person are merged
-automatically (earlier lines in the window and the file are relabelled).
+labelled with the name of someone in the room (or yours). When a sentence sounds about equally like two
+voices, or is too short to tell, it takes the voice of the sentences around it instead of a guess; the person
+who was just talking keeps the turn when it is a close call. Only clear, long sentences change how a voice is
+remembered, so a named voice doesn't drift towards someone else. Two "Speaker N" that turn out to be the same
+person are merged automatically (earlier lines in the window and the file are relabelled).
 
 ## Editing the transcript
 
@@ -183,7 +186,8 @@ show the Verba window either.
 ## Filtering
 
 Whisper tends to produce stock phrases on silence, such as `[INAUDIBLE]` or "Thank you for watching". These
-are removed, and repetition loops ("no, no, no, …" many times over) are cut to one occurrence. Lines where the
+are removed, and repetition loops ("no, no, no, …" many times over) are cut to one occurrence. An "And so on."
+or "Etc." on its own, which Whisper adds over the silence at the end of a piece of speech, is removed too. Lines where the
 microphone only picked up the speaker output are dropped as well (`[output] echo_dedupe`). Quiet microphone
 audio while the call is talking is skipped (`[output] mic_leak_ratio`).
 

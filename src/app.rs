@@ -15,7 +15,7 @@ use crate::capture::CaptureHandle;
 use crate::config::{Config, resolve, root, save_setting};
 use crate::segmenter::{Chunk, LatestPartials, Source};
 use crate::speakers::SpeakerRegistry;
-use crate::transcriber::TranscriptWriter;
+use crate::writer::TranscriptWriter;
 
 /// Everything the window shows comes through these events.
 pub enum UiEvent {
@@ -562,6 +562,15 @@ impl Core {
         log::info!("Line {time} {old_label} -> {new_label}");
     }
 
+    /// "This line" given to a known voice: the line's voiceprint teaches that voice (and stops counting for
+    /// the voice it was taken for). `start` is the line's time of day today.
+    pub fn confirm_voice(&self, speaker_id: &str, start: chrono::NaiveTime, seconds: f32) {
+        let Some(s) = &self.speakers else { return };
+        let Some(at) = Local::now().date_naive().and_time(start).and_local_timezone(Local).single() else { return };
+        let from = at.timestamp_millis() as f64 / 1000.0;
+        s.confirm(speaker_id, from, from + seconds as f64);
+    }
+
     /// A line's text edited in the window: file and Claude's context follow.
     pub fn edit_line(&self, time: &str, label: &str, old_text: &str, new_text: &str) {
         if let Err(e) = self.writer.edit_line(time, label, old_text, new_text) {
@@ -586,7 +595,7 @@ impl Core {
     pub fn add_note(&self, text: &str) -> String {
         let time = Local::now().format("%H:%M:%S").to_string();
         self.writer.append(&format!("[{time}] [{NOTE_LABEL}] {text}"));
-        self.writer.record_edit(&crate::transcriber::Edit::Note { time: time.clone(), text: text.to_string() });
+        self.writer.record_edit(&crate::writer::Edit::Note { time: time.clone(), text: text.to_string() });
         self.answerer.add_note(&time, NOTE_LABEL, text);
         time
     }
@@ -611,12 +620,17 @@ impl Core {
     }
 
     /// "New transcript": later lines go to a new file in a new folder; Claude no longer sees the old lines.
+    /// Recording stops and waits for Start again (as after launch), so the new session can be named first.
     pub fn new_transcript(&self) {
         let suffix = self.call_app.lock().unwrap().clone().unwrap_or_default();
         self.writer.new_file(&suffix);
         self.answerer.reset_context();
-        log::info!("New transcript started");
-        self.ui.send(UiEvent::Note(format!("New transcript started {}", Local::now().format("%H:%M"))));
+        self.started.store(false, Ordering::Relaxed);
+        self.manual_pause.store(true, Ordering::Relaxed);
+        self.silence_paused.store(false, Ordering::Relaxed);
+        self.apply_pause();
+        log::info!("New transcript started; waiting for Start");
+        self.ui.send(UiEvent::Note(format!("New transcript {} – press Start to record", Local::now().format("%H:%M"))));
     }
 
     /// Names the session: appended to the transcript folder, which is renamed if it already exists.
@@ -674,7 +688,7 @@ impl Core {
                         vocabulary: c.str("whisper", "vocabulary"),
                         voice_model: core.speakers.as_ref().map_or_else(|| c.str("speakers", "model"), |s| s.model().to_string()),
                         named: core.speakers.as_ref().map(|s| s.named_voiceprints()).unwrap_or_default(),
-                        voice_threshold: core.speakers.as_ref().map_or(0.75, |s| s.threshold()),
+                        voice_threshold: core.speakers.as_ref().map_or(0.84, |s| s.threshold()),
                         cluster_threshold: c.f64("final", "cluster_threshold") as f32,
                         int8: c.bool("experimental", "int8_models"),
                         parallel: c.bool("experimental", "parallel_diarization"),
