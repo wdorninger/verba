@@ -14,6 +14,7 @@ use sherpa_onnx::{
 };
 
 use crate::retranscribe::{Job, Segment, SpeechParams, decode, timestamp};
+use crate::transcriber::{Edit, read_edits};
 use crate::segmenter::{RATE, Source};
 use crate::speakers::Embedder;
 
@@ -42,6 +43,12 @@ pub struct FinalJob {
     pub voice_threshold: f32,
     /// sherpa-onnx clustering threshold: larger = fewer speakers.
     pub cluster_threshold: f32,
+    /// GPU: prefer OpenVINO's int8 Whisper model.
+    pub int8: bool,
+    /// Diarize (CPU) while Whisper runs (GPU) instead of afterwards; ignored with the CPU backend.
+    pub parallel: bool,
+    /// CPU threads for the voiceprints that name the clusters.
+    pub voice_threads: i32,
 }
 
 /// Maps positions in the recording to wall-clock time, from `<audio>.timeline` (written by the recorder).
@@ -95,9 +102,38 @@ fn live_lines(transcript: &Path, date: Option<NaiveDateTime>) -> Vec<(NaiveDateT
             let (time, rest) = rest.split_once("] [")?;
             let (label, _) = rest.split_once("] ")?;
             let t = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?;
-            (label != "Screenshot").then(|| (date.and_time(t), label.to_string()))
+            // Screenshots and the user's notes are not voices.
+            (label != "Screenshot" && label != crate::app::NOTE_LABEL).then(|| (date.and_time(t), label.to_string()))
         })
         .collect()
+}
+
+/// Silences the audio of paragraphs removed (redacted) from the live transcript, in every channel, so the
+/// bigger model never hears them: from just before the line's time to just after its spoken length. Returns
+/// how many stretches were silenced. (Dropping sentences afterwards is unreliable: the final model's sentences
+/// can span several live lines.)
+fn silence_removed(channels: &mut [Vec<f32>], edits: &[Edit], timeline: &Timeline) -> usize {
+    let Some(date) = timeline.wall(0.0).map(|w| w.date()) else { return 0 };
+    let duration = channels.first().map_or(0.0, |c| c.len() as f64 / RATE as f64);
+    let mut count = 0;
+    for e in edits {
+        let Edit::Remove { time, seconds } = e else { continue };
+        // Exact to the millisecond (older files: to the second, so a second more is silenced).
+        let Ok(t) = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S%.f") else { continue };
+        let whole_second = !time.contains('.');
+        let Some(off) = timeline.offset(date.and_time(t), duration) else { continue };
+        let a = ((off - 0.2).max(0.0) * RATE as f64) as usize;
+        let b = ((off + *seconds as f64 + 0.3 + if whole_second { 1.0 } else { 0.0 }) * RATE as f64) as usize;
+        for c in channels.iter_mut() {
+            let (a, b) = (a.min(c.len()), b.min(c.len()));
+            c[a..b].fill(0.0);
+        }
+        count += 1;
+    }
+    if count > 0 {
+        log::info!("Final transcript: {count} removed paragraph(s) silenced in the audio");
+    }
+    count
 }
 
 /// The label most live lines carry within the given stretches of the recording.
@@ -199,7 +235,7 @@ fn diarize(audio: &[f32], voice_model: &str, threshold: f32) -> Result<Vec<(f64,
 /// Makes `<transcript>_final.txt`; returns its path and how many call voices were found.
 pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progress: &mut dyn FnMut(&str, f32)) -> Result<(PathBuf, usize)> {
     progress("reading the recording", 0.0);
-    let channels = decode(&job.audio)?;
+    let mut channels = decode(&job.audio)?;
     let duration = channels[0].len() as f64 / RATE as f64;
     let timeline = Timeline::parse(&std::fs::read_to_string(job.audio.with_extension("timeline")).unwrap_or_default());
     let sources: Vec<Source> = if timeline.channels.len() == channels.len() {
@@ -210,6 +246,9 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         vec![Source::Them]
     };
     let labels: Vec<&str> = sources.iter().map(|s| s.label()).collect();
+    // Paragraphs removed from the live transcript stay out; the user's notes are added at their time.
+    let edits = read_edits(&job.audio.with_extension("edits"));
+    silence_removed(&mut channels, &edits, &timeline);
 
     // 1. Text, with the bigger model.
     let text_job = Job {
@@ -218,13 +257,37 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         backend: job.backend.clone(),
         language: job.language.clone(),
         vocabulary: job.vocabulary.clone(),
+        int8: job.int8,
     };
     let mut text_progress = |t: &str, f: f32| progress(t, f * 0.85);
-    let t = crate::retranscribe::transcribe_channels(&channels, &labels, &text_job, speech, threads, beam, &mut text_progress)?;
+    // Diarization only needs the audio: with Whisper on the GPU it can run on the CPU at the same time.
+    let parallel = job.parallel && job.backend != "cpu";
+    let started = std::time::Instant::now();
+    let (t, mut diarized) = if parallel {
+        let them: Vec<usize> = (0..channels.len()).filter(|&c| sources.get(c) == Some(&Source::Them)).collect();
+        let channels = &channels;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = them
+                .iter()
+                .map(|&c| (c, scope.spawn(move || diarize(&channels[c], &job.voice_model, job.cluster_threshold))))
+                .collect();
+            let t = crate::retranscribe::transcribe_channels(channels, &labels, &text_job, speech, threads, beam, &mut text_progress);
+            log::info!("Final transcript: text ready after {:.0} s", started.elapsed().as_secs_f64());
+            let diarized: Vec<(usize, Result<Vec<(f64, f64, usize)>>)> = handles
+                .into_iter()
+                .map(|(c, h)| (c, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("speaker diarization crashed")))))
+                .collect();
+            log::info!("Final transcript: voices ready after {:.0} s (in parallel)", started.elapsed().as_secs_f64());
+            (t, diarized)
+        })
+    } else {
+        (crate::retranscribe::transcribe_channels(&channels, &labels, &text_job, speech, threads, beam, &mut text_progress), Vec::new())
+    };
+    let t = t?;
 
     // 2. Voices.
     progress("telling voices apart", 0.86);
-    let embedder = Embedder::load(&job.voice_model)?;
+    let embedder = Embedder::load(&job.voice_model, job.voice_threads)?;
     let live = live_lines(&job.audio.with_extension("txt"), timeline.wall(0.0));
     let mut channel_labels: Vec<Vec<String>> = vec![Vec::new(); channels.len()]; // per channel: label per cluster
     let mut clusters_per_channel: Vec<Vec<(f64, f64, usize)>> = vec![Vec::new(); channels.len()];
@@ -232,7 +295,10 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
     for (c, source) in sources.iter().enumerate() {
         let speech_of = |c: usize| t.segments.iter().filter(|s| s.2 == c).map(|s| (s.0, s.1)).collect::<Vec<_>>();
         if *source == Source::Them {
-            let clusters = diarize(&channels[c], &job.voice_model, job.cluster_threshold)?;
+            let clusters = match diarized.iter().position(|(x, _)| *x == c) {
+                Some(i) => diarized.swap_remove(i).1?,
+                None => diarize(&channels[c], &job.voice_model, job.cluster_threshold)?,
+            };
             let count = clusters.iter().map(|c| c.2 + 1).max().unwrap_or(0);
             for k in 0..count {
                 let spans: Vec<String> =
@@ -278,6 +344,8 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         }
     }
 
+    log::info!("Final transcript: text and voices done after {:.0} s", started.elapsed().as_secs_f64());
+
     // 3. Label each sentence and write the file.
     progress("writing", 0.98);
     let labelled: Vec<(f64, f64, String, String)> = t
@@ -303,9 +371,26 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         call_voices,
         t.seconds_taken,
     );
-    for (at, label, line) in join_lines(&labelled) {
-        let time = timeline.wall(at).map_or_else(|| timestamp(at), |w| w.format("%H:%M:%S").to_string());
-        text.push_str(&format!("[{time}] [{label}] {line}\n"));
+    if !edits.is_empty() {
+        text.push_str("# Removed paragraphs and notes from the live transcript are applied; text edits are not\n");
+    }
+    let mut lines: Vec<(String, String)> = join_lines(&labelled)
+        .into_iter()
+        .map(|(at, label, line)| {
+            let time = timeline.wall(at).map_or_else(|| timestamp(at), |w| w.format("%H:%M:%S").to_string());
+            (time.clone(), format!("[{time}] [{label}] {line}\n"))
+        })
+        .collect();
+    let notes = edits.iter().filter_map(|e| match e {
+        Edit::Note { time, text } => Some((time.clone(), format!("[{time}] [{}] {text}\n", crate::app::NOTE_LABEL))),
+        _ => None,
+    });
+    lines.extend(notes);
+    if started.is_some() {
+        lines.sort_by(|a, b| a.0.cmp(&b.0)); // times of day (stable: a note stays after a line of the same second)
+    }
+    for (_, line) in lines {
+        text.push_str(&line);
     }
     std::fs::write(&out, text).with_context(|| format!("writing {}", out.display()))?;
     log::info!("Final transcript ({call_voices} call voices, {:.0} s): {}", t.seconds_taken, out.display());
@@ -350,12 +435,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("verba-final-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("t.txt");
-        std::fs::write(&f, "# Transcript started\n[10:00:05] [Rakesh] Hello\n[10:00:09] [Screenshot] s.png\n[10:00:12] [Speaker 3] Yes\n").unwrap();
+        std::fs::write(&f, "# Transcript started\n[10:00:05] [Rakesh] Hello\n[10:00:09] [Screenshot] s.png\n[10:00:10] [Note] Ask Rakesh\n[10:00:12] [Speaker 3] Yes\n").unwrap();
         let date = NaiveDateTime::parse_from_str("2026-11-17T10:00:00", "%Y-%m-%dT%H:%M:%S").ok();
         let lines = live_lines(&f, date);
         assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["Rakesh", "Speaker 3"]);
         let t = Timeline::parse("0.000\t2026-11-17T10:00:00.000\n");
         assert_eq!(majority_label(&[(4.0, 8.0)], &lines, &t, 60.0).as_deref(), Some("Rakesh"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_paragraphs_are_silenced() {
+        let t = Timeline::parse("0.000\t2026-11-17T10:00:00.000\n");
+        let mut channels = vec![vec![1.0f32; 20 * RATE], vec![1.0f32; 20 * RATE]];
+        let edits = vec![Edit::Remove { time: "10:00:05.400".into(), seconds: 3.0 }, Edit::Note { time: "10:00:06".into(), text: "x".into() }];
+        assert_eq!(silence_removed(&mut channels, &edits, &t), 1);
+        let at = |s: f64| channels[1][(s * RATE as f64) as usize];
+        assert_eq!((at(5.1), at(5.3), at(7.0), at(8.6), at(8.8)), (1.0, 0.0, 0.0, 0.0, 1.0));
+        assert_eq!(channels[0][(7.0 * RATE as f64) as usize], 0.0, "every channel");
     }
 }

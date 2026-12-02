@@ -127,6 +127,7 @@ fn toml_value(value: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Float(f) => format!("{f:?}"),
         Value::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::Array(a) => format!("[{}]", a.iter().map(toml_value).collect::<Vec<_>>().join(", ")),
         other => other.to_string(),
     }
 }
@@ -135,9 +136,15 @@ fn toml_value(value: &Value) -> String {
 pub fn save_setting(section: &str, key: &str, value: &Value) -> Result<()> {
     let path = config_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(&path, with_setting(&text, section, key, value)?)?;
+    Ok(())
+}
+
+/// `text` (config.toml) with one setting changed or added.
+fn with_setting(text: &str, section: &str, key: &str, value: &Value) -> Result<String> {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let pattern = Regex::new(&format!(
-        r#"(?s)^(\s*{}\s*=\s*)("(?:[^"\\]|\\.)*"|[^#\s]+)(.*)$"#,
+        r#"(?s)^(\s*{}\s*=\s*)(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|[^#\s]+)(.*)$"#,
         regex::escape(key)
     ))?;
     let header = Regex::new(r"^\s*\[([^\]]+)\]")?;
@@ -155,8 +162,7 @@ pub fn save_setting(section: &str, key: &str, value: &Value) -> Result<()> {
         if current.as_deref() == Some(section) {
             if let Some(m) = pattern.captures(&lines[i]) {
                 lines[i] = format!("{}{}{}", &m[1], toml_value(value), &m[3]);
-                std::fs::write(&path, lines.concat())?;
-                return Ok(());
+                return Ok(lines.concat());
             }
         }
     }
@@ -171,6 +177,24 @@ pub fn save_setting(section: &str, key: &str, value: &Value) -> Result<()> {
         Some(i) => lines.insert(i, new_line),
         None => lines.push(format!("\n[{section}]\n{new_line}")),
     }
-    std::fs::write(&path, lines.concat())?;
-    Ok(())
+    Ok(lines.concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_rewritten_in_place() {
+        let text = "[speakers]\nenabled = true  # on\nsources = [\"them\", \"me\"]  # \"them\" = call\n\n[ui]\ntheme = \"dark\"\n";
+        let them = Value::Array(vec![Value::String("them".into())]);
+        let out = with_setting(text, "speakers", "sources", &them).unwrap();
+        assert!(out.contains("sources = [\"them\"]  # \"them\" = call\n"), "{out}");
+        let out = with_setting(&out, "speakers", "enabled", &Value::Boolean(false)).unwrap();
+        assert!(out.contains("enabled = false  # on\n"), "{out}");
+        let out = with_setting(&out, "experimental", "int8_models", &Value::Boolean(true)).unwrap();
+        assert!(out.ends_with("\n[experimental]\nint8_models = true\n"), "{out}");
+        let parsed: Table = out.parse().unwrap();
+        assert_eq!(parsed["speakers"]["sources"].as_array().unwrap().len(), 1);
+    }
 }

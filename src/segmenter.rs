@@ -132,7 +132,8 @@ struct Segmenter {
 
     noise: f32,
     pending: Vec<f32>,
-    preroll: VecDeque<Vec<f32>>,
+    /// The last `PREROLL_FRAMES` frames of silence before speech, as samples.
+    preroll: VecDeque<f32>,
     chunk: Option<Vec<f32>>,
     chunk_start: DateTime<Local>,
     speech_samples: usize,
@@ -170,7 +171,7 @@ pub fn run(core: Arc<Core>, source: Source, input: Receiver<AudioBlock>, out: Se
         noise_ratio,
         noise: min_rms,
         pending: Vec::new(),
-        preroll: VecDeque::with_capacity(PREROLL_FRAMES + 1),
+        preroll: VecDeque::with_capacity(PREROLL_FRAMES * FRAME),
         chunk: None,
         chunk_start: Local::now(),
         speech_samples: 0,
@@ -210,10 +211,11 @@ pub fn run(core: Arc<Core>, source: Source, input: Receiver<AudioBlock>, out: Se
         s.pending.extend_from_slice(&block);
         let n = s.pending.len() / FRAME;
         let pending = std::mem::take(&mut s.pending);
-        for i in 0..n {
-            s.process(&pending[i * FRAME..(i + 1) * FRAME]);
+        for frame in pending.chunks_exact(FRAME) {
+            s.process(frame);
         }
-        s.pending = pending[n * FRAME..].to_vec();
+        s.pending = pending;
+        s.pending.drain(..n * FRAME); // keeps the buffer: no allocation per block
     }
     s.flush();
 }
@@ -241,7 +243,7 @@ impl Segmenter {
 
         let Some(chunk) = self.chunk.as_mut() else {
             if speech {
-                let mut chunk: Vec<f32> = self.preroll.drain(..).flatten().collect();
+                let mut chunk: Vec<f32> = self.preroll.drain(..).collect();
                 chunk.extend_from_slice(frame);
                 let secs = chunk.len() as f64 / RATE as f64;
                 self.chunk_start = Local::now() - TimeDelta::microseconds((secs * 1e6) as i64);
@@ -251,10 +253,10 @@ impl Segmenter {
                 self.chunk_id += 1;
                 self.last_partial_len = 0;
             } else {
-                if self.preroll.len() == PREROLL_FRAMES {
-                    self.preroll.pop_front();
+                if self.preroll.len() >= PREROLL_FRAMES * FRAME {
+                    self.preroll.drain(..FRAME);
                 }
-                self.preroll.push_back(frame.to_vec());
+                self.preroll.extend(frame);
             }
             return;
         };
@@ -338,6 +340,19 @@ mod tests {
         for _ in 0..(seconds * RATE as f64) as usize / FRAME {
             s.process(&frame);
         }
+    }
+
+    #[test]
+    fn chunk_starts_with_300_ms_before_speech() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut s = segmenter(tx);
+        feed(&mut s, 2.0, false);
+        feed(&mut s, 4.5, true);
+        feed(&mut s, 1.0, false);
+        let chunk = rx.try_recv().expect("a chunk");
+        let lead = chunk.audio.iter().take_while(|v| **v == 0.0).count();
+        // The loud test frame starts with sin(0) = 0, so allow that one sample.
+        assert!((PREROLL_FRAMES * FRAME..=PREROLL_FRAMES * FRAME + 1).contains(&lead), "{lead} silent samples before speech");
     }
 
     #[test]

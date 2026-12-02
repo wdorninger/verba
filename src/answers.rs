@@ -124,6 +124,32 @@ impl Answerer {
         }
     }
 
+    /// One line given to another name: that line in the context follows.
+    pub fn rename_line(&self, time: &str, old_label: &str, text: &str, new_label: &str) {
+        self.replace_line(&format!("[{time}] [{old_label}] {text}"), Some(format!("[{time}] [{new_label}] {text}")));
+    }
+
+    /// Replaces (edited) or with `None` drops (redacted) the last context line that is exactly `old`.
+    pub fn replace_line(&self, old: &str, new: Option<String>) {
+        let mut s = self.state.lock().unwrap();
+        let Some(i) = s.context.iter().rposition(|l| l == old) else { return };
+        match new {
+            Some(n) => s.context[i] = n,
+            None => {
+                s.context.remove(i);
+            }
+        }
+    }
+
+    /// A note typed by the user: Claude sees it as context (it is never treated as a question).
+    pub fn add_note(&self, time: &str, label: &str, text: &str) {
+        let mut s = self.state.lock().unwrap();
+        if s.context.len() == 50 {
+            s.context.pop_front();
+        }
+        s.context.push_back(format!("[{time}] [{label}] {text}"));
+    }
+
     /// New transcript: questions from now on are sent without the previous transcript's lines.
     pub fn reset_context(&self) {
         self.state.lock().unwrap().context.clear();
@@ -208,10 +234,12 @@ impl Answerer {
                 let took = started.elapsed().as_secs_f32();
                 let skip = Regex::new(r"(?i)^\W*SKIP\W*$").unwrap();
                 if skip.is_match(answer.trim()) {
-                    log::info!("Claude skipped ({took:.1}s): {}", q.text);
+                    log::info!("Claude skipped ({took:.1}s)");
+                    log::debug!("Skipped question: {}", q.text);
                     core.ui.send(UiEvent::AnswerSkipped(q.qid));
                 } else {
-                    log::info!("Claude answered ({took:.1}s, {model}): {}", q.text);
+                    log::info!("Claude answered ({took:.1}s, {model})");
+                    log::debug!("Answered question: {}", q.text);
                     core.writer.append_answer(&q.time, &q.label, &q.text, &model, took, &answer);
                     core.ui.send(UiEvent::AnswerDone { qid: q.qid, text: answer });
                 }

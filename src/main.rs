@@ -10,10 +10,13 @@ mod claude;
 mod config;
 mod engine;
 mod finalpass;
+mod hotkeys;
 mod logger;
 mod markdown;
 mod models;
 mod openvino;
+mod playback;
+mod profiles;
 mod recorder;
 mod retranscribe;
 mod screenshots;
@@ -38,6 +41,11 @@ use crate::app::Core;
 use crate::config::Config;
 
 /// Opens a file or folder like a double click in Explorer.
+/// A path's file name as text (empty if it has none).
+pub fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 pub fn shell_open(path: &Path) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -85,7 +93,15 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-/// `--transcribe <file.mp3|wav> [--model small] [--backend gpu|cpu] [--language en] [--vocabulary "A, B"]`: transcribes a recording
+/// `--int8` / `--fp16` override `[experimental] int8_models` (to compare both on the same file).
+fn int8_flag(args: &[String], cfg: &Config) -> bool {
+    if args.iter().any(|a| a == "--fp16") {
+        return false;
+    }
+    args.iter().any(|a| a == "--int8") || cfg.bool("experimental", "int8_models")
+}
+
+/// `--transcribe <file.mp3|wav> [--model small] [--backend gpu|cpu] [--language en] [--vocabulary "A, B"] [--int8|--fp16]`: transcribes a recording
 /// like Settings → Audio does, writes `<file>_<model>-<engine>.txt` next to it and prints it (also to check the
 /// installation without a call). Model, engine and language default to config.toml.
 fn transcribe_file(args: &[String], path: &str) -> anyhow::Result<()> {
@@ -96,6 +112,7 @@ fn transcribe_file(args: &[String], path: &str) -> anyhow::Result<()> {
         backend: arg(args, "--backend").map_or_else(|| cfg.str("whisper", "backend"), str::to_string),
         language: arg(args, "--language").map_or_else(|| cfg.str("whisper", "language"), str::to_string),
         vocabulary: arg(args, "--vocabulary").map_or_else(|| cfg.str("whisper", "vocabulary"), str::to_string),
+        int8: int8_flag(args, &cfg),
     };
     let speech = retranscribe::SpeechParams {
         silence_seconds: cfg.f64("segmenter", "silence_seconds"),
@@ -120,7 +137,7 @@ fn transcribe_file(args: &[String], path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--final <file.mp3> [--model large-v3-turbo] [--backend gpu]`: makes the final transcript of a recording
+/// `--final <file.mp3> [--model large-v3-turbo] [--backend gpu] [--int8|--fp16] [--parallel|--sequential]`: makes the final transcript of a recording
 /// (as after a call) and prints it. Names come from `speakers.json` and the transcript next to the recording.
 fn final_file(args: &[String], path: &str) -> anyhow::Result<()> {
     let cfg = Config::load();
@@ -140,6 +157,11 @@ fn final_file(args: &[String], path: &str) -> anyhow::Result<()> {
         named: registry.named_voiceprints(),
         voice_threshold: registry.threshold(),
         cluster_threshold: arg(args, "--cluster-threshold").and_then(|t| t.parse().ok()).unwrap_or(cfg.f64("final", "cluster_threshold") as f32),
+        int8: int8_flag(args, &cfg),
+        // --parallel / --sequential override [experimental] parallel_diarization.
+        parallel: !args.iter().any(|a| a == "--sequential")
+            && (args.iter().any(|a| a == "--parallel") || cfg.bool("experimental", "parallel_diarization")),
+        voice_threads: cfg.i64("speakers", "threads") as i32,
     };
     let speech = retranscribe::SpeechParams {
         silence_seconds: cfg.f64("segmenter", "silence_seconds"),

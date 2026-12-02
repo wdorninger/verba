@@ -16,6 +16,10 @@ pub enum TrayAction {
     CallsOnly,
     Summarize,
     Screenshot,
+    /// ⭐ in the transcript at this moment.
+    Bookmark,
+    /// Show the window with the note field focused.
+    Note,
     NewTranscript,
     OpenTranscript,
     OpenFolder,
@@ -42,6 +46,8 @@ pub struct Tray {
     calls_only: CheckMenuItem,
     summarize: MenuItem,
     last: Option<(State, String, &'static str, bool, bool)>,
+    /// Where tray actions go (the hotkeys send theirs here too).
+    tx: Sender<TrayAction>,
 }
 
 fn state_color(state: State) -> [u8; 3] {
@@ -67,6 +73,7 @@ impl Tray {
         let calls_only = CheckMenuItem::new("Only during calls", true, false, None);
         let summarize = MenuItem::new("Summarize transcript (Claude)", false, None);
         let shot = MenuItem::new("Take screenshot", true, None);
+        let bookmark = MenuItem::new("Add bookmark ⭐", true, None);
         let new_transcript = MenuItem::new("New transcript", true, None);
         let open = MenuItem::new("Open transcript", true, None);
         let folder = MenuItem::new("Open transcripts folder", true, None);
@@ -81,6 +88,7 @@ impl Tray {
             &calls_only,
             &summarize,
             &shot,
+            &bookmark,
             &new_transcript,
             &open,
             &folder,
@@ -94,6 +102,7 @@ impl Tray {
             (calls_only.id().clone(), TrayAction::CallsOnly),
             (summarize.id().clone(), TrayAction::Summarize),
             (shot.id().clone(), TrayAction::Screenshot),
+            (bookmark.id().clone(), TrayAction::Bookmark),
             (new_transcript.id().clone(), TrayAction::NewTranscript),
             (open.id().clone(), TrayAction::OpenTranscript),
             (folder.id().clone(), TrayAction::OpenFolder),
@@ -104,6 +113,7 @@ impl Tray {
             let _ = tx.send(a);
             ctx.request_repaint();
         };
+        let own_tx = tx.clone();
         {
             let (tx, ctx) = (tx.clone(), ctx.clone());
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -125,7 +135,11 @@ impl Tray {
             .with_icon(icon(State::Loading).expect("tray icon"))
             .build()?;
         ICON.with(|i| *i.borrow_mut() = Some(icon));
-        Ok((Tray { status, pause, calls_only, summarize, last: None }, rx))
+        Ok((Tray { status, pause, calls_only, summarize, last: None, tx: own_tx }, rx))
+    }
+
+    pub fn sender(&self) -> Sender<TrayAction> {
+        self.tx.clone()
     }
 
     /// Mirrors the app state in the icon colour, tooltip and menu (cheap when nothing changed).

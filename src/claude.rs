@@ -16,7 +16,9 @@ Lines look like '[HH:MM:SS] [Speaker] text'; speaker names and some words may be
 Write everything, including the section headings, in the main language of the transcript. \
 Output Markdown with exactly these sections: Summary (3-6 sentences), Decisions, \
 Action items (who / what / until when, if mentioned) and Open questions. \
-Write 'none' (translated) for empty sections. Do not invent facts that are not in the transcript.";
+Write 'none' (translated) for empty sections. Do not invent facts that are not in the transcript. \
+Lines labelled [Note] were written by the user during the meeting; a ⭐ marks a moment the user flagged as \
+important, so give those moments weight.";
 
 pub fn find_claude() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -99,7 +101,7 @@ pub fn summarize(transcript: &Path, model: &str) -> Result<PathBuf> {
     let text = std::fs::read_to_string(transcript).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     anyhow::ensure!(!lines.is_empty(), "The transcript is still empty.");
-    let name = transcript.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = crate::file_name(&transcript);
     log::info!("Summarizing {name} with Claude ({model}, {} lines)", lines.len());
     let answer = run_claude(
         &format!("Summarize this meeting transcript:\n\n{}", lines.join("\n")),

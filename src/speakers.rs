@@ -61,11 +61,12 @@ pub struct Embedder {
 }
 
 impl Embedder {
-    pub fn load(model: &str) -> Result<Embedder> {
+    /// `threads` below 1 means the default, 2.
+    pub fn load(model: &str, threads: i32) -> Result<Embedder> {
         let path = model_path(model)?;
         let config = SpeakerEmbeddingExtractorConfig {
             model: Some(path.to_string_lossy().into_owned()),
-            num_threads: 2,
+            num_threads: if threads < 1 { 2 } else { threads.min(16) },
             ..Default::default()
         };
         let extractor = SpeakerEmbeddingExtractor::create(&config).context("could not load the voice model")?;
@@ -283,8 +284,9 @@ impl SpeakerRegistry {
         *self.threshold.lock().unwrap() = t as f32;
     }
 
-    pub fn load_model(&self) -> Result<()> {
-        let e = Embedder::load(&self.model)?;
+    /// `threads`: CPU threads for voiceprints (`[speakers] threads`).
+    pub fn load_model(&self, threads: i32) -> Result<()> {
+        let e = Embedder::load(&self.model, threads)?;
         *self.embedder.lock().unwrap() = Some(e);
         log::info!("Speaker model loaded ({} known speakers)", self.inner.lock().unwrap().speakers.len());
         Ok(())
@@ -489,7 +491,7 @@ impl SpeakerRegistry {
                 } else {
                     *self.notice.lock().unwrap() = Some(format!(
                         "New voice model: the {named} named voice(s) need to be named again once (the old ones are kept in {})",
-                        aside.file_name().unwrap_or_default().to_string_lossy()
+                        crate::file_name(&aside)
                     ));
                     return;
                 };

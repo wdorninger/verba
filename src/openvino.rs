@@ -105,9 +105,27 @@ impl Api {
     }
 }
 
-/// The model folder: an existing Hugging Face cache download if present, else our own download.
-fn model_dir(model: &str) -> Result<PathBuf> {
-    let repo = if model.contains('/') { model.to_string() } else { format!("OpenVINO/whisper-{model}-fp16-ov") };
+/// The model's Hugging Face repository and its folder. A plain name ("small") means OpenVINO's fp16 export,
+/// or with `int8` their int8 export when there is one (usually faster on Intel GPUs); a name with `/` is a
+/// repository as is.
+fn model_dir(model: &str, int8: bool) -> Result<(String, PathBuf)> {
+    if model.contains('/') {
+        return Ok((model.to_string(), repo_dir(model)?));
+    }
+    if int8 {
+        let repo = format!("OpenVINO/whisper-{model}-int8-ov");
+        match repo_dir(&repo) {
+            Ok(dir) => return Ok((repo, dir)),
+            Err(e) => log::warn!("No int8 model {repo} ({e:#}); using the fp16 one"),
+        }
+    }
+    let repo = format!("OpenVINO/whisper-{model}-fp16-ov");
+    let dir = repo_dir(&repo)?;
+    Ok((repo, dir))
+}
+
+/// A repository's folder: an existing Hugging Face cache download if present, else our own download.
+fn repo_dir(repo: &str) -> Result<PathBuf> {
     let hf = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
         .join(".cache/huggingface/hub")
         .join(format!("models--{}", repo.replace('/', "--")))
@@ -146,6 +164,8 @@ fn model_dir(model: &str) -> Result<PathBuf> {
 pub struct OpenVinoWhisper {
     api: Api,
     pipeline: Ptr,
+    /// The Hugging Face repository the model came from (shows whether int8 or fp16 runs).
+    pub repo: String,
 }
 // No token limit here: OpenVINO GenAI 2026.4 ignored max_new_tokens and max_length from the C API (set on
 // the config from ..._get_generation_config, or in a JSON for ..._create_from_json; tested 2026-11-17), so
@@ -155,9 +175,9 @@ pub struct OpenVinoWhisper {
 unsafe impl Send for OpenVinoWhisper {}
 
 impl OpenVinoWhisper {
-    pub fn load(model: &str, device: &str) -> Result<OpenVinoWhisper> {
+    pub fn load(model: &str, device: &str, int8: bool) -> Result<OpenVinoWhisper> {
         let api = Api::load()?;
-        let dir = model_dir(model)?;
+        let (repo, dir) = model_dir(model, int8)?;
         // Compiled GPU kernels: first start ~30 s, later ~2 s.
         let cache = crate::config::model_dir().join("ov-cache");
         std::fs::create_dir_all(&cache)?;
@@ -172,7 +192,7 @@ impl OpenVinoWhisper {
             unsafe { (api.pipeline_create)(path.as_ptr(), dev.as_ptr(), 2, &mut pipeline, key.as_ptr(), value.as_ptr()) },
             "pipeline",
         )?;
-        Ok(OpenVinoWhisper { api, pipeline })
+        Ok(OpenVinoWhisper { api, pipeline, repo })
     }
 
     pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &Prompt) -> Result<Vec<Part>> {
@@ -263,7 +283,7 @@ mod tests {
         use crate::whisper::Prompt;
         let wav = std::env::var("VERBA_TEST_WAV").expect("VERBA_TEST_WAV");
         let audio = &crate::retranscribe::decode(std::path::Path::new(&wav)).unwrap()[0];
-        let mut w = super::OpenVinoWhisper::load("small", "GPU").unwrap();
+        let mut w = super::OpenVinoWhisper::load("small", "GPU", false).unwrap();
         let text = |w: &mut super::OpenVinoWhisper, p: &Prompt| {
             w.transcribe(audio, Some("en"), p).unwrap().iter().map(|p| p.2.clone()).collect::<Vec<_>>().join(" ")
         };

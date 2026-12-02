@@ -42,7 +42,11 @@ off until you switch them on.
   follows, including in later calls.
 - **One transcript per call** in *Only calls* mode, started and stopped by your call app's use of the
   microphone.
-- **Screenshots** on demand or whenever the screen changes noticeably, linked from the transcript.
+- **Edit the transcript live**: correct a paragraph's text (new names and terms are offered for the
+  vocabulary), hear a line from the recording, give one line to another speaker, redact a paragraph (with
+  Undo; the final transcript follows), and add notes and ⭐ bookmarks, also by global hotkey.
+- **Screenshots** on demand or whenever the screen changes noticeably, shown as thumbnails in the transcript;
+  the Verba window itself is left out.
 - **Optional summaries and live answers**: decisions, action items and open questions after the call; answers to
   questions while it is still running.
 - **Windows 11 look** with light and dark mode, search, zoom and always-on-top.

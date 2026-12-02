@@ -90,10 +90,18 @@ fn open(
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let paused = core.paused.clone();
+    let playback_until = core.playback_until.clone();
 
     let deliver = move |mono: Vec<f32>| {
         if source == Source::Me {
             mic.touch();
+        }
+        if source == Source::Them {
+            // Our own playback of the recording comes out of the speakers: don't record it again.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            if now < playback_until.load(Ordering::Relaxed) {
+                return;
+            }
         }
         if !paused.load(Ordering::Relaxed) {
             let _ = tx.send((rate, mono));

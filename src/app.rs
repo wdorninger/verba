@@ -1,7 +1,7 @@
 //! Shared application state and actions (the non-UI part of the tray app).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,10 +19,13 @@ use crate::transcriber::TranscriptWriter;
 
 /// Everything the window shows comes through these events.
 pub enum UiEvent {
-    Line { time: String, speaker_id: String, label: String, text: String },
+    /// `seconds`: how long the line was spoken (0 for notes), to find it in the recording.
+    /// `start`: the exact start time (`time` is to the second).
+    Line { time: String, start: chrono::NaiveTime, seconds: f32, speaker_id: String, label: String, text: String },
     Partial { label: String, text: String },
     Note(String),
-    Screenshot { time: String, path: PathBuf },
+    /// `thumb`: a small RGBA copy ([width, height], pixels) shown in the transcript.
+    Screenshot { time: String, path: PathBuf, thumb: Option<([usize; 2], Vec<u8>)> },
     Summary { title: String, text: String, path: Option<PathBuf> },
     Summarizing(bool),
     AnswerPending { qid: u64, time: String, label: String, question: String },
@@ -62,6 +65,9 @@ pub enum State {
     Error,
 }
 
+/// Speaker label of notes written by the user (transcript file and window).
+pub const NOTE_LABEL: &str = "Note";
+
 pub const SETTING_KEYS: &[&str] = &[
     "summary.enabled",
     "summary.model",
@@ -75,6 +81,19 @@ pub const SETTING_KEYS: &[&str] = &[
     "whisper.vocabulary",
     "whisper.model",
     "whisper.backend",
+    "whisper.beam_size",
+    "whisper.cpu_threads",
+    "whisper.use_previous_text",
+    "segmenter.max_chunk_seconds",
+    "segmenter.silence_seconds",
+    "ui.live_preview",
+    "speakers.enabled",
+    "speakers.sources",
+    "speakers.threads",
+    "experimental.int8_models",
+    "experimental.parallel_diarization",
+    "experimental.background_voices",
+    "experimental.preview_tail_seconds",
     "recording.save_audio",
     "final.auto",
     "final.model",
@@ -84,7 +103,12 @@ pub const SETTING_KEYS: &[&str] = &[
     "screenshots.monitor",
     "screenshots.auto",
     "screenshots.change_percent",
+    "screenshots.hide_window",
     "ui.theme",
+    "hotkeys.bookmark",
+    "hotkeys.note",
+    "hotkeys.screenshot",
+    "hotkeys.pause",
 ];
 
 pub struct Core {
@@ -92,6 +116,8 @@ pub struct Core {
     pub stop: AtomicBool,
     /// What capture obeys: manual pause, or no call in calls-only mode.
     pub paused: Arc<AtomicBool>,
+    /// Until this time (ms since the Unix epoch) the speaker capture ignores what it hears: our own playback.
+    pub playback_until: Arc<AtomicU64>,
     pub manual_pause: AtomicBool,
     /// Pressed Start at least once: the app starts paused, so a session name can be entered first.
     started: AtomicBool,
@@ -155,6 +181,7 @@ impl Core {
         let core = Core {
             stop: AtomicBool::new(false),
             paused: Arc::new(AtomicBool::new(true)),
+            playback_until: Arc::new(AtomicU64::new(0)),
             // Nothing is recorded until the user presses Start (after naming the session, if they like).
             manual_pause: AtomicBool::new(true),
             started: AtomicBool::new(false),
@@ -303,8 +330,14 @@ impl Core {
         }
     }
 
-    /// Writes one transcript line: file, window and the question spotter.
-    pub fn write_line(&self, start: DateTime<Local>, speaker_id: &str, label: &str, text: &str, source: Source) {
+    /// The speaker capture ignores the next `d` (a recording is being played back).
+    pub fn ignore_speakers_for(&self, d: Duration) {
+        let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default() + d;
+        self.playback_until.store(until.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Writes one transcript line (spoken for `seconds` from `start`): file, window and the question spotter.
+    pub fn write_line(&self, start: DateTime<Local>, seconds: f32, speaker_id: &str, label: &str, text: &str, source: Source) {
         // Use the voice's current name: a line identified just before a rename or merge gets the new one.
         let current = self.speakers.as_ref().and_then(|s| s.current(speaker_id));
         let (speaker_id, label) = match &current {
@@ -313,11 +346,15 @@ impl Core {
         };
         let time = start.format("%H:%M:%S").to_string();
         let line = format!("[{time}] [{label}] {text}");
-        log::info!("{line}");
+        // The text only at debug level: a paragraph removed later must not stay in the log.
+        log::info!("[{time}] [{label}] ({} words)", text.split_whitespace().count());
+        log::debug!("{line}");
         *self.last_speech.lock().unwrap() = Instant::now();
         self.writer.append(&line);
         self.ui.send(UiEvent::Line {
             time: time.clone(),
+            start: start.time(),
+            seconds,
             speaker_id: speaker_id.into(),
             label: label.into(),
             text: text.into(),
@@ -472,7 +509,7 @@ impl Core {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = crate::file_name(&path);
                 let event = match crate::claude::summarize(&path, &model) {
                     Ok(out) => UiEvent::Summary {
                         title: format!("Summary – {name}"),
@@ -513,6 +550,53 @@ impl Core {
         }
         self.answerer.rename(&result.0, &result.2);
         Some(result)
+    }
+
+    /// "This line": one line given to another name. The transcript file, answers file and Claude's context
+    /// follow; voiceprints and voice names are not changed.
+    pub fn rename_line(&self, time: &str, old_label: &str, text: &str, new_label: &str) {
+        if let Err(e) = self.writer.rename_line(time, old_label, text, new_label) {
+            log::error!("Could not update transcript file: {e}");
+        }
+        self.answerer.rename_line(time, old_label, text, new_label);
+        log::info!("Line {time} {old_label} -> {new_label}");
+    }
+
+    /// A line's text edited in the window: file and Claude's context follow.
+    pub fn edit_line(&self, time: &str, label: &str, old_text: &str, new_text: &str) {
+        if let Err(e) = self.writer.edit_line(time, label, old_text, new_text) {
+            log::error!("Could not update transcript file: {e}");
+        }
+        self.answerer.replace_line(&format!("[{time}] [{label}] {old_text}"), Some(format!("[{time}] [{label}] {new_text}")));
+        log::info!("Line {time} [{label}] edited");
+    }
+
+    /// Redacts a line: removed from the file, the answers file and Claude's context, and noted in the
+    /// `.edits` file so the final transcript leaves it out too. Not logged with its text.
+    pub fn remove_line(&self, time: &str, start: chrono::NaiveTime, seconds: f32, label: &str, text: &str) {
+        if let Err(e) = self.writer.remove_line(time, start, seconds, label, text) {
+            log::error!("Could not update transcript file: {e}");
+        }
+        self.answerer.replace_line(&format!("[{time}] [{label}] {text}"), None);
+        log::info!("Line {time} [{label}] removed");
+    }
+
+    /// A written note: goes into the transcript file as `[time] [Note] text` and into Claude's context.
+    /// Returns the time stamp.
+    pub fn add_note(&self, text: &str) -> String {
+        let time = Local::now().format("%H:%M:%S").to_string();
+        self.writer.append(&format!("[{time}] [{NOTE_LABEL}] {text}"));
+        self.writer.record_edit(&crate::transcriber::Edit::Note { time: time.clone(), text: text.to_string() });
+        self.answerer.add_note(&time, NOTE_LABEL, text);
+        time
+    }
+
+    /// Lines named by hand renamed together (no voice behind them): file and Claude's context follow.
+    pub fn relabel_lines(&self, old_label: &str, new_label: &str) {
+        if let Err(e) = self.writer.rename(old_label, new_label) {
+            log::error!("Could not update transcript file: {e}");
+        }
+        self.answerer.rename(old_label, new_label);
     }
 
     /// Voices merged automatically: earlier lines in the file, the answers context and the window follow.
@@ -579,7 +663,7 @@ impl Core {
             .name("final".into())
             .spawn(move || {
                 let _one_at_a_time = core.final_lock.lock().unwrap();
-                let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = crate::file_name(&audio);
                 let (job, speech, threads, beam) = {
                     let c = core.cfg.lock().unwrap();
                     let job = crate::finalpass::FinalJob {
@@ -592,6 +676,9 @@ impl Core {
                         named: core.speakers.as_ref().map(|s| s.named_voiceprints()).unwrap_or_default(),
                         voice_threshold: core.speakers.as_ref().map_or(0.75, |s| s.threshold()),
                         cluster_threshold: c.f64("final", "cluster_threshold") as f32,
+                        int8: c.bool("experimental", "int8_models"),
+                        parallel: c.bool("experimental", "parallel_diarization"),
+                        voice_threads: c.i64("speakers", "threads") as i32,
                     };
                     let speech = crate::retranscribe::SpeechParams {
                         silence_seconds: c.f64("segmenter", "silence_seconds"),
@@ -621,7 +708,7 @@ impl Core {
                 core.ui.repaint();
                 match result {
                     Ok((out, voices)) => {
-                        let file = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let file = crate::file_name(&out);
                         core.ui.send(UiEvent::Note(format!("Final transcript ready ({voices} call voice(s)): {file}")));
                         core.ui.send(UiEvent::FinalReady(out));
                     }
@@ -669,7 +756,7 @@ impl Core {
         std::thread::Builder::new()
             .name("retranscribe".into())
             .spawn(move || {
-                let name = job.file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = crate::file_name(&job.file);
                 core.ui.send(UiEvent::Note(format!("Transcribing {name} again with '{}' ({})…", job.model, job.backend)));
                 let mut progress = |text: &str, done: f32| {
                     *core.retranscribing.lock().unwrap() = Some((text.to_string(), done));
@@ -679,7 +766,7 @@ impl Core {
                 *core.retranscribing.lock().unwrap() = None;
                 match result {
                     Ok(out) => {
-                        let file = out.file_name().unwrap_or_default().to_string_lossy();
+                        let file = crate::file_name(&out);
                         core.ui.send(UiEvent::Note(format!("Re-transcription saved: {file}")));
                         crate::shell_open(&out);
                     }

@@ -48,6 +48,14 @@ threshold = 0.75     # higher = stricter (one person may split in two -> fix by 
 min_seconds = 1.5    # shorter sentences never create a new speaker
 model = "wespeaker_en_voxceleb_resnet34_LM.onnx"  # voice model (sherpa-onnx "speaker-recongition-models" release);
                      # changing it sets named voices aside until switched back
+threads = 2          # CPU threads for voiceprints (live)
+
+[experimental]       # performance options to try (Settings → Performance); all off = the normal behaviour
+int8_models = false          # GPU: use OpenVINO's int8 Whisper models (OpenVINO/whisper-<model>-int8-ov) where one
+                             # exists, usually faster on Intel GPUs; first use downloads it; else the fp16 model
+parallel_diarization = false # final transcript: tell voices apart on the CPU while Whisper runs on the GPU
+background_voices = false    # live: recognise voices on their own thread, so the next chunk doesn't wait for them
+preview_tail_seconds = 0     # live preview: transcribe only the last N seconds of unfinished speech (0 = all of it)
 
 [summary]
 enabled = false          # always off at startup; switch Claude on in the window for the session (summaries + answers via the Claude Code CLI)
@@ -67,6 +75,13 @@ monitor = "primary"       # which screen: "primary", "all", or a screen number 1
 auto = false              # while recording, save a screenshot whenever enough of the screen changed
 change_percent = 10       # auto: share of the screen (in %) that must differ from the last screenshot
 check_seconds = 2         # auto: how often the screen is checked
+hide_window = true        # leave the Verba window out of screenshots (also hides it from screen sharing)
+
+[hotkeys]                 # work in any app; empty = off; e.g. "Ctrl+Alt+B", "Ctrl+Shift+F9"; applied at start
+bookmark = "Ctrl+Alt+B"   # mark this moment in the transcript (⭐)
+note = "Ctrl+Alt+N"       # open the window with the note field focused
+screenshot = "Ctrl+Alt+S"
+pause = "Ctrl+Alt+P"
 
 [ui]
 show_window_on_start = true   # live text window

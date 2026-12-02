@@ -15,7 +15,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::engine::Engine;
 use crate::segmenter::RATE;
-use crate::transcriber::{clean_name, clean_parts};
+use crate::transcriber::clean_name;
 use crate::whisper::Prompt;
 
 /// Decodes an MP3 or WAV file into one 16 kHz f32 Vec per channel.
@@ -134,6 +134,8 @@ pub struct Job {
     pub language: String,
     /// Comma-separated names and terms, as in the live app.
     pub vocabulary: String,
+    /// GPU: prefer OpenVINO's int8 model (`[experimental] int8_models`).
+    pub int8: bool,
 }
 
 pub fn timestamp(seconds: f64) -> String {
@@ -167,7 +169,7 @@ pub fn transcribe_channels(
     let windows: Vec<Vec<(usize, usize)>> = channels.iter().take(labels.len()).map(|c| speech_windows(c, speech)).collect();
     let speech_total: usize = windows.iter().flatten().map(|(a, b)| b - a).sum();
     progress(&format!("loading Whisper '{}'", job.model), 0.0);
-    let (mut engine, info) = Engine::load(&job.model, &job.backend, threads, beam)?;
+    let (mut engine, info) = Engine::load(&job.model, &job.backend, threads, beam, job.int8)?;
     let language = (!job.language.is_empty()).then_some(job.language.as_str());
     let started = Instant::now();
     let mut segments: Vec<Segment> = Vec::new();
@@ -181,8 +183,7 @@ pub fn transcribe_channels(
                 previous.clear();
             }
             let prompt = Prompt { vocabulary: job.vocabulary.clone(), previous: previous.clone() };
-            let (parts, _) = engine.transcribe(&channels[c][a..b], language, &prompt)?;
-            let (parts, shortened) = clean_parts(parts);
+            let (parts, _, shortened) = engine.transcribe(&channels[c][a..b], language, &prompt)?;
             let text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
             previous = if shortened { String::new() } else { text.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect() };
             previous_end = b;
@@ -219,7 +220,7 @@ pub fn run(job: &Job, speech: SpeechParams, threads: i32, beam: i32, progress: &
     let out = job.file.with_file_name(format!("{stem}_{}-{engine_tag}.txt", clean_name(&job.model)));
     let mut text = format!(
         "# Re-transcription of {}\n# {}{}; language: {}{}\n# {} of audio ({} with speech) transcribed in {:.0} s ({:.2}x real time)\n",
-        job.file.file_name().unwrap_or_default().to_string_lossy(),
+        crate::file_name(&job.file),
         info.detail,
         info.fallback.as_ref().map_or(String::new(), |f| format!(" (GPU failed: {f})")),
         if job.language.is_empty() { "auto-detect" } else { job.language.as_str() },

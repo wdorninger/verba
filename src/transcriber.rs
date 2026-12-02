@@ -406,13 +406,8 @@ impl TranscriptWriter {
         let mut result = rename_session(&old_folder, &new_folder, &old_name, &new_name);
         if result.is_ok() {
             // The header line names the session too.
-            let path = self.path_of(&s);
-            if path.exists() {
-                result = std::fs::read_to_string(&path).and_then(|text| {
-                    let rest = text.split_once('\n').map_or("", |(_, r)| r);
-                    std::fs::write(&path, format!("{}{rest}", header(&s)))
-                });
-            }
+            let first = header(&s);
+            result = rewrite(&self.path_of(&s), |text| format!("{first}{}", text.split_once('\n').map_or("", |(_, r)| r)));
         } else {
             s.tag = old_tag;
         }
@@ -435,13 +430,67 @@ impl TranscriptWriter {
     pub fn rename(&self, old_label: &str, new_label: &str) -> std::io::Result<()> {
         let s = self.inner.lock().unwrap(); // no folder rename in between
         let path = self.path_of(&s);
-        for path in [path.clone(), answers_path(&path)] {
-            if path.exists() {
-                let text = std::fs::read_to_string(&path)?;
-                std::fs::write(&path, text.replace(&format!("] [{old_label}] "), &format!("] [{new_label}] ")))?;
+        let (old, new) = (format!("] [{old_label}] "), format!("] [{new_label}] "));
+        rewrite(&path, |text| text.replace(&old, &new))?;
+        rewrite(&answers_path(&path), |text| text.replace(&old, &new))
+    }
+
+    /// Gives one line already written to another name (the last matching line), and questions asked about it
+    /// in the answers file.
+    pub fn rename_line(&self, time: &str, old_label: &str, text: &str, new_label: &str) -> std::io::Result<()> {
+        let s = self.inner.lock().unwrap();
+        let path = self.path_of(&s);
+        replace_line(&path, &format!("[{time}] [{old_label}] {text}"), Some(&format!("[{time}] [{new_label}] {text}")))?;
+        let (old, new) = (format!("## [{time}] [{old_label}] "), format!("## [{time}] [{new_label}] "));
+        rewrite(&answers_path(&path), |text| text.replace(&old, &new))
+    }
+
+    /// A line edited in the window: its text in the transcript file follows (the last matching line).
+    pub fn edit_line(&self, time: &str, label: &str, old_text: &str, new_text: &str) -> std::io::Result<()> {
+        let s = self.inner.lock().unwrap();
+        replace_line(&self.path_of(&s), &format!("[{time}] [{label}] {old_text}"), Some(&format!("[{time}] [{label}] {new_text}")))
+    }
+
+    /// Redacts a line: removes it from the transcript file, and Claude's questions and answers about it
+    /// (entries headed with the same time and speaker) from the answers file. The removal is noted in the
+    /// `.edits` file (time and length, no text) for the final transcript.
+    pub fn remove_line(&self, time: &str, start: chrono::NaiveTime, seconds: f32, label: &str, text: &str) -> std::io::Result<()> {
+        let s = self.inner.lock().unwrap();
+        let path = self.path_of(&s);
+        replace_line(&path, &format!("[{time}] [{label}] {text}"), None)?;
+        append_edit(&path, &Edit::Remove { time: start.format("%H:%M:%S%.3f").to_string(), seconds })?;
+        let prefix = format!("## [{time}] [{label}] ");
+        rewrite(&answers_path(&path), |text| {
+            let mut skipping = false;
+            let mut out = String::with_capacity(text.len());
+            for line in text.split_inclusive('\n') {
+                if line.starts_with("## ") || line.starts_with("# ") {
+                    skipping = line.starts_with(&prefix);
+                }
+                if !skipping {
+                    out.push_str(line);
+                }
             }
+            out
+        })
+    }
+
+    /// Notes an edit in `<transcript>.edits` (read by the final transcript).
+    pub fn record_edit(&self, edit: &Edit) {
+        let s = self.inner.lock().unwrap();
+        if let Err(e) = append_edit(&self.path_of(&s), edit) {
+            log::error!("Could not write the edits file: {e}");
         }
-        Ok(())
+    }
+
+    /// The current transcript's recording: the MP3 being written, else `<transcript>.mp3` if it exists.
+    pub fn audio_path(&self) -> Option<PathBuf> {
+        let s = self.inner.lock().unwrap();
+        if let Some((p, _)) = &s.audio {
+            return Some(p.clone());
+        }
+        let p = self.path_of(&s).with_extension("mp3");
+        p.exists().then_some(p)
     }
 
     /// Records a Claude question and answer in `<transcript>_answers.md`, next to the transcript.
@@ -507,6 +556,64 @@ fn rename_session(old_folder: &std::path::Path, new_folder: &std::path::Path, ol
     result
 }
 
+/// An edit of the live transcript that the final transcript (made from the recording) applies too.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum Edit {
+    /// A removed (redacted) paragraph: its start time of day (HH:MM:SS.mmm) and how long it was spoken.
+    Remove { time: String, seconds: f32 },
+    /// A note written by the user.
+    Note { time: String, text: String },
+}
+
+/// Appends an edit to `<transcript>.edits` (JSON lines), if the transcript exists.
+fn append_edit(transcript: &std::path::Path, edit: &Edit) -> std::io::Result<()> {
+    if !transcript.exists() {
+        return Ok(());
+    }
+    let line = serde_json::to_string(edit).map_err(std::io::Error::other)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(transcript.with_extension("edits"))
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+}
+
+/// Reads `<transcript>.edits`; unreadable lines are skipped.
+pub fn read_edits(path: &std::path::Path) -> Vec<Edit> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Replaces (or with `None` removes) the last line of `path` that is exactly `old`. Text in the file can span
+/// several lines when a paragraph was edited with line breaks; it is matched as a whole.
+fn replace_line(path: &std::path::Path, old: &str, new: Option<&str>) -> std::io::Result<()> {
+    let old = format!("{old}\n");
+    rewrite(path, |text| {
+        let at = text.rmatch_indices(&old).map(|(i, _)| i).find(|&i| i == 0 || text.as_bytes()[i - 1] == b'\n');
+        match at {
+            Some(i) => format!("{}{}{}", &text[..i], new.map_or(String::new(), |n| format!("{n}\n")), &text[i + old.len()..]),
+            None => text.to_string(),
+        }
+    })
+}
+
+/// Rewrites a file through `change`, if it exists; it is only written when the text changed.
+fn rewrite(path: &std::path::Path, change: impl FnOnce(&str) -> String) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let new = change(&text);
+    if new != text {
+        std::fs::write(path, new)?;
+    }
+    Ok(())
+}
+
 fn answers_path(transcript: &std::path::Path) -> PathBuf {
     let stem = transcript.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     transcript.with_file_name(format!("{stem}_answers.md"))
@@ -527,13 +634,64 @@ mod writer_tests {
         assert!(std::fs::read_to_string(w.path()).unwrap().contains("[Hanna] What"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn rename_line_changes_only_that_line() {
+        let dir = std::env::temp_dir().join(format!("verba-line-{}", std::process::id()));
+        let w = super::TranscriptWriter::new(dir.clone());
+        w.append("[10:00:00] [Speaker 1] Hello.");
+        w.append("[10:00:05] [Speaker 1] What is the deadline?");
+        w.append("[10:00:09] [Speaker 1] Hello.");
+        w.append_answer("10:00:05", "Speaker 1", "What is the deadline?", "haiku", 2.5, "Friday.");
+        w.rename_line("10:00:05", "Speaker 1", "What is the deadline?", "Mark").unwrap();
+        w.rename_line("10:00:00", "Speaker 1", "Hello.", "Hanna").unwrap();
+        let text = std::fs::read_to_string(w.path()).unwrap();
+        assert!(text.contains("[10:00:00] [Hanna] Hello.\n[10:00:05] [Mark] What is the deadline?\n[10:00:09] [Speaker 1] Hello.\n"));
+        let answers = std::fs::read_to_string(super::answers_path(&w.path())).unwrap();
+        assert!(answers.contains("## [10:00:05] [Mark] What is the deadline?"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edit_and_remove_line() {
+        let dir = std::env::temp_dir().join(format!("verba-edit-{}", std::process::id()));
+        let w = super::TranscriptWriter::new(dir.clone());
+        w.append("[10:00:00] [Hanna] Hello.");
+        w.append("[10:00:05] [Hanna] My card number is 1234.");
+        w.append("[10:00:09] [Note] Ask about pricing.");
+        w.append_answer("10:00:00", "Hanna", "Hello.", "haiku", 1.0, "Hi.");
+        w.append_answer("10:00:05", "Hanna", "My card number is 1234.", "haiku", 1.0, "Secret.");
+        w.edit_line("10:00:00", "Hanna", "Hello.", "Hello, everyone.").unwrap();
+        let start = chrono::NaiveTime::from_hms_milli_opt(10, 0, 5, 250).unwrap();
+        w.remove_line("10:00:05", start, 3.5, "Hanna", "My card number is 1234.").unwrap();
+        w.record_edit(&super::Edit::Note { time: "10:00:09".into(), text: "Ask about pricing.".into() });
+        let edits = super::read_edits(&w.path().with_extension("edits"));
+        assert_eq!(
+            edits,
+            vec![
+                super::Edit::Remove { time: "10:00:05.250".into(), seconds: 3.5 },
+                super::Edit::Note { time: "10:00:09".into(), text: "Ask about pricing.".into() }
+            ]
+        );
+        assert!(!std::fs::read_to_string(w.path().with_extension("edits")).unwrap().contains("1234"));
+        let text = std::fs::read_to_string(w.path()).unwrap();
+        assert!(text.contains("[10:00:00] [Hanna] Hello, everyone.\n[10:00:09] [Note] Ask about pricing.\n"));
+        assert!(!text.contains("1234"));
+        let answers = std::fs::read_to_string(super::answers_path(&w.path())).unwrap();
+        assert!(answers.contains("## [10:00:00] [Hanna] Hello.") && answers.contains("Hi."));
+        assert!(!answers.contains("1234") && !answers.contains("Secret."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 struct Transcriber {
     core: Arc<Core>,
+    /// The voices thread (`[experimental] background_voices`); None = recognised here, inline.
+    voices: Option<crossbeam_channel::Sender<VoiceJob>>,
     model: Engine,
     fast_model: Option<Whisper>,
     catching_up: bool,
+    /// Recent speaker lines (start, end, lowercased text), to recognise their echo on the mic.
     recent_them: VecDeque<(DateTime<Local>, DateTime<Local>, String)>,
     finalized: HashMap<Source, u64>,
     language: HashMap<Source, String>,
@@ -543,16 +701,59 @@ struct Transcriber {
     mic_level: MicLevel,
 }
 
+/// The settings one chunk is transcribed with, read once (one consistent view of the config per chunk).
+struct ChunkSettings {
+    /// Configured language; `None` = detect.
+    language: Option<String>,
+    redetect_every: i64,
+    vocabulary: String,
+    use_previous: bool,
+    catchup_seconds: f64,
+    model: String,
+    mic_leak_ratio: f64,
+    echo_dedupe: bool,
+    min_seconds: f32,
+    /// Live preview: only the last this many seconds (0 = all).
+    preview_tail_seconds: f64,
+}
+
+impl ChunkSettings {
+    fn read(core: &Core) -> ChunkSettings {
+        let c = core.cfg.lock().unwrap();
+        let language = c.str("whisper", "language");
+        ChunkSettings {
+            language: (!language.is_empty()).then_some(language),
+            redetect_every: c.i64("whisper", "redetect_every").max(1),
+            vocabulary: c.str("whisper", "vocabulary"),
+            use_previous: c.bool("whisper", "use_previous_text"),
+            catchup_seconds: c.f64("whisper", "catchup_seconds"),
+            model: c.str("whisper", "model"),
+            mic_leak_ratio: c.f64("output", "mic_leak_ratio"),
+            echo_dedupe: c.bool("output", "echo_dedupe"),
+            min_seconds: c.f64("speakers", "min_seconds") as f32,
+            preview_tail_seconds: c.f64("experimental", "preview_tail_seconds").max(0.0),
+        }
+    }
+}
+
 /// Previous text older than this is not used as context.
 const PREVIOUS_MAX_AGE_S: i64 = 30;
 const PREVIOUS_CHARS: usize = 200;
 
 pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
     let (model_name, threads, beam) = core.whisper_settings();
-    let backend = core.cfg.lock().unwrap().str("whisper", "backend");
+    let (backend, int8, background_voices, voice_threads) = {
+        let c = core.cfg.lock().unwrap();
+        (
+            c.str("whisper", "backend"),
+            c.bool("experimental", "int8_models"),
+            c.bool("experimental", "background_voices"),
+            c.i64("speakers", "threads") as i32,
+        )
+    };
     log::info!("Loading Whisper model '{model_name}' (first run downloads it)...");
     crate::models::set_progress(format!("Loading speech model '{model_name}'…"), None);
-    let model = match Engine::load(&model_name, &backend, threads, beam) {
+    let model = match Engine::load(&model_name, &backend, threads, beam, int8) {
         Ok((m, info)) => {
             let fallback = info.fallback.clone();
             core.set_engine(info);
@@ -572,15 +773,35 @@ pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
     log::info!("Model loaded");
     if let Some(speakers) = &core.speakers {
         crate::models::set_progress("Loading voice recognition…", None);
-        if let Err(e) = speakers.load_model() {
+        if let Err(e) = speakers.load_model(voice_threads) {
             log::error!("Speaker recognition unavailable: {e:#}");
         }
     }
     crate::models::clear_progress();
     core.on_ready();
 
+    // Optionally, voices are recognised and lines written on their own thread, so Whisper can go on with the
+    // next chunk meanwhile. One thread, fed in order, keeps the lines in order.
+    let (voices, voices_thread) = if background_voices && core.speakers.is_some() {
+        let (tx, rx) = crossbeam_channel::unbounded::<VoiceJob>();
+        let core = core.clone();
+        let handle = std::thread::Builder::new()
+            .name("voices".into())
+            .spawn(move || {
+                for job in rx {
+                    write_lines(&core, job);
+                }
+            })
+            .expect("spawn voices thread");
+        log::info!("Voices are recognised on their own thread");
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let mut t = Transcriber {
         core: core.clone(),
+        voices,
         model,
         fast_model: None,
         catching_up: false,
@@ -615,20 +836,95 @@ pub fn run(core: Arc<Core>, input: Receiver<Chunk>) {
             t.handle(chunk);
         }
     }
+    // Lines still queued for the voices thread are written before the transcriber ends.
+    drop(t);
+    if let Some(h) = voices_thread {
+        let _ = h.join();
+    }
+}
+
+/// A transcribed chunk on its way to voice recognition and the transcript.
+struct VoiceJob {
+    chunk: Chunk,
+    parts: Vec<Part>,
+    text: String,
+    min_seconds: f32,
+}
+
+/// Tells the voices in a transcribed chunk apart (if voice recognition covers its source) and writes its lines.
+fn write_lines(core: &Arc<Core>, job: VoiceJob) {
+    let VoiceJob { chunk, parts, text, min_seconds } = job;
+    let speakers = match &core.speakers {
+        Some(s) if core.speaker_sources.contains(&chunk.source) => s,
+        _ => {
+            let seconds = (chunk.end() - chunk.start).as_seconds_f64() as f32;
+            core.write_line(chunk.start, seconds, chunk.source.id(), chunk.source.label(), &text, chunk.source);
+            return;
+        }
+    };
+
+    // A chunk can hold several voices when people talk without a pause, so identify each
+    // sentence segment on its own and start a new line whenever the voice changes.
+    // Consecutive short sentences are recognised together (one voiceprint), long ones on their own.
+    let started = std::time::Instant::now();
+    let groups = voice_groups(&parts, min_seconds);
+    let group_count = groups.len();
+    let mut whos: Vec<Option<(String, String)>> = vec![None; parts.len()];
+    for group in groups {
+        let a = ((parts[group.start].0 * RATE as f32) as usize).min(chunk.audio.len());
+        let b = ((parts[group.end - 1].1 * RATE as f32) as usize).clamp(a, chunk.audio.len());
+        let who = speakers.identify(&chunk.audio[a..b], chunk.source).unwrap_or_else(|e| {
+            log::error!("Speaker identification failed: {e:#}");
+            None
+        });
+        for w in &mut whos[group] {
+            *w = who.clone();
+        }
+    }
+    log::debug!("voices: {group_count} group(s) in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+    // An unclear short sentence ("Thanks.", "Great.") usually opens the next speaker's turn,
+    // so take the following sentence's voice, else the previous one, else whoever spoke last.
+    let fallback = (chunk.source.id().to_string(), chunk.source.label().to_string());
+    for i in 0..whos.len() {
+        if whos[i].is_none() {
+            let after = whos[i + 1..].iter().flatten().next().cloned();
+            let before = whos[..i].iter().rev().flatten().next().cloned();
+            whos[i] = Some(
+                after.or(before).or_else(|| speakers.last_recent(chunk.source)).unwrap_or_else(|| fallback.clone()),
+            );
+        }
+    }
+    core.apply_merges(speakers.take_merges());
+    // (start, end, id, label, texts)
+    let mut turns: Vec<(f32, f32, String, String, Vec<&str>)> = Vec::new();
+    for ((start, end, seg_text), who) in parts.iter().zip(whos) {
+        let (id, label) = who.unwrap();
+        match turns.last_mut() {
+            Some(t) if t.2 == id => {
+                t.1 = *end;
+                t.4.push(seg_text);
+            }
+            _ => turns.push((*start, *end, id, label, vec![seg_text])),
+        }
+    }
+    for (start, end, id, label, texts) in turns {
+        let at = chunk.start + TimeDelta::milliseconds((start * 1000.0) as i64);
+        core.write_line(at, (end - start).max(0.0), &id, &label, &texts.join(" "), chunk.source);
+    }
 }
 
 impl Transcriber {
     /// Returns the cleaned parts, the detected language and whether a repetition loop was cut.
     fn transcribe(&mut self, audio: &[f32], language: Option<&str>, fast: bool, prompt: &Prompt) -> (Vec<Part>, Option<String>, bool) {
         let result = match self.fast_model.as_mut().filter(|_| fast) {
-            Some(m) => m.transcribe(audio, language, prompt),
-            None => self.model.transcribe(audio, language, prompt),
-        };
-        match result {
-            Ok((parts, detected)) => {
+            Some(m) => m.transcribe(audio, language, prompt).map(|(parts, detected)| {
                 let (parts, shortened) = clean_parts(parts);
                 (parts, detected, shortened)
-            }
+            }),
+            None => self.model.transcribe(audio, language, prompt), // already cleaned
+        };
+        match result {
+            Ok(r) => r,
             Err(e) => {
                 log::error!("Transcription failed: {e:#}");
                 (Vec::new(), None, false)
@@ -637,16 +933,12 @@ impl Transcriber {
     }
 
     /// Vocabulary from the settings and, if switched on, the recent text of the same source.
-    fn prompt(&self, source: Source, at: DateTime<Local>) -> Prompt {
-        let (vocabulary, use_previous) = {
-            let c = self.core.cfg.lock().unwrap();
-            (c.str("whisper", "vocabulary"), c.bool("whisper", "use_previous_text"))
-        };
+    fn prompt(&self, source: Source, at: DateTime<Local>, s: &ChunkSettings) -> Prompt {
         let previous = match self.previous.get(&source) {
-            Some((text, when)) if use_previous && (at - *when).num_seconds() < PREVIOUS_MAX_AGE_S => text.clone(),
+            Some((text, when)) if s.use_previous && (at - *when).num_seconds() < PREVIOUS_MAX_AGE_S => text.clone(),
             _ => String::new(),
         };
-        Prompt { vocabulary, previous }
+        Prompt { vocabulary: s.vocabulary.clone(), previous }
     }
 
     fn remember(&mut self, source: Source, text: &str, end: DateTime<Local>, shortened: bool) {
@@ -662,16 +954,13 @@ impl Transcriber {
     }
 
     /// Falls back to the fast 'base' model while transcription lags far behind the speech.
-    fn pick_fast(&mut self, chunk: &Chunk) -> bool {
+    fn pick_fast(&mut self, chunk: &Chunk, s: &ChunkSettings) -> bool {
         let delay = (Local::now() - chunk.end()).as_seconds_f64();
         self.core.set_delay(delay);
         if self.model.is_gpu() {
             return false; // the GPU is already faster than CPU 'base', so falling back wouldn't help
         }
-        let (catchup, model) = {
-            let c = self.core.cfg.lock().unwrap();
-            (c.f64("whisper", "catchup_seconds"), c.str("whisper", "model"))
-        };
+        let (catchup, model) = (s.catchup_seconds, s.model.as_str());
         if !self.catching_up && catchup > 0.0 && delay > catchup && model != "base" && model != "tiny" {
             log::info!("{delay:.0} s behind: switching to fast model until caught up");
             if self.fast_model.is_none() {
@@ -691,19 +980,23 @@ impl Transcriber {
     }
 
     fn preview(&mut self, chunk: &Chunk) {
-        let language = self.configured_language().or_else(|| self.language.get(&chunk.source).cloned());
-        let prompt = self.prompt(chunk.source, chunk.start);
-        let (parts, _, _) = self.transcribe(&chunk.audio, language.as_deref(), false, &prompt);
-        let text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
+        let s = ChunkSettings::read(&self.core);
+        let language = s.language.clone().or_else(|| self.language.get(&chunk.source).cloned());
+        let prompt = self.prompt(chunk.source, chunk.start, &s);
+        // Each preview transcribes the unfinished chunk from its start, so long speech gets ever more
+        // expensive; optionally only its end is previewed.
+        let tail = (s.preview_tail_seconds * RATE as f64) as usize;
+        let cut = tail > 0 && chunk.audio.len() > tail;
+        let audio = if cut { &chunk.audio[chunk.audio.len() - tail..] } else { &chunk.audio[..] };
+        let (parts, _, _) = self.transcribe(audio, language.as_deref(), false, &prompt);
+        let mut text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
+        if cut && !text.is_empty() {
+            text = format!("… {text}");
+        }
         // The final version may have arrived while this preview was being computed.
         if !text.is_empty() && chunk.chunk_id > self.finalized.get(&chunk.source).copied().unwrap_or(0) {
             self.core.ui.send(UiEvent::Partial { label: chunk.source.label().into(), text });
         }
-    }
-
-    fn configured_language(&self) -> Option<String> {
-        let l = self.core.cfg.lock().unwrap().str("whisper", "language");
-        if l.is_empty() { None } else { Some(l) }
     }
 
     fn handle(&mut self, chunk: Chunk) {
@@ -714,8 +1007,9 @@ impl Transcriber {
         if chunk.audio.is_empty() {
             return;
         }
-        let configured = self.configured_language();
-        let redetect_every = self.core.cfg.lock().unwrap().i64("whisper", "redetect_every").max(1);
+        let s = ChunkSettings::read(&self.core);
+        let configured = s.language.clone();
+        let redetect_every = s.redetect_every;
         let mut language = configured.clone();
         if language.is_none() && self.since_detect.get(&chunk.source).copied().unwrap_or(redetect_every) < redetect_every
         {
@@ -723,7 +1017,7 @@ impl Transcriber {
             language = self.language.get(&chunk.source).cloned();
             *self.since_detect.get_mut(&chunk.source).unwrap() += 1;
         }
-        let fast = self.pick_fast(&chunk);
+        let fast = self.pick_fast(&chunk, &s);
         // A quiet mic chunk while the call is talking is headset leakage or room noise, which Whisper turns
         // into invented sentences: skip it (also saves the GPU time).
         let mut mic_level = None;
@@ -731,8 +1025,7 @@ impl Transcriber {
             let level = speech_level(&chunk.audio);
             let secs = (chunk.end() - chunk.start).as_seconds_f64().max(0.01);
             let overlap = self.core.them_activity.overlap(chunk.start, chunk.end()) / secs;
-            let ratio = self.core.cfg.lock().unwrap().f64("output", "mic_leak_ratio");
-            if self.mic_level.is_leak(level, overlap, ratio) {
+            if self.mic_level.is_leak(level, overlap, s.mic_leak_ratio) {
                 log::debug!(
                     "Skipped quiet mic chunk during call audio ({secs:.1} s, level {level:.4}, usual {:.4})",
                     self.mic_level.median().unwrap_or(0.0)
@@ -743,7 +1036,7 @@ impl Transcriber {
                 mic_level = Some(level); // counted as the user's level only if it turns out to be speech
             }
         }
-        let prompt = self.prompt(chunk.source, chunk.start);
+        let prompt = self.prompt(chunk.source, chunk.start, &s);
         let (parts, detected, shortened) = self.transcribe(&chunk.audio, language.as_deref(), fast, &prompt);
         if language.is_none() && configured.is_none() {
             if let Some(d) = detected {
@@ -759,65 +1052,21 @@ impl Transcriber {
         }
         let text = parts.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join(" ");
         self.remember(chunk.source, &text, chunk.end(), shortened);
-        let echo_dedupe = self.core.cfg.lock().unwrap().bool("output", "echo_dedupe");
         if chunk.source == Source::Them {
             if self.recent_them.len() == 20 {
                 self.recent_them.pop_front();
             }
-            self.recent_them.push_back((chunk.start, chunk.end(), text.clone()));
-        } else if echo_dedupe && self.is_echo(&chunk, &text) {
+            self.recent_them.push_back((chunk.start, chunk.end(), text.to_lowercase()));
+        } else if s.echo_dedupe && self.is_echo(&chunk, &text) {
             log::debug!("Dropped echo: {text}");
             return;
         }
-        let core = self.core.clone();
-        let speakers = match &core.speakers {
-            Some(s) if core.speaker_sources.contains(&chunk.source) => s,
-            _ => {
-                core.write_line(chunk.start, chunk.source.id(), chunk.source.label(), &text, chunk.source);
-                return;
+        let job = VoiceJob { chunk, parts, text, min_seconds: s.min_seconds };
+        match &self.voices {
+            Some(tx) => {
+                let _ = tx.send(job);
             }
-        };
-
-        // A chunk can hold several voices when people talk without a pause, so identify each
-        // sentence segment on its own and start a new line whenever the voice changes.
-        // Consecutive short sentences are recognised together (one voiceprint), long ones on their own.
-        let min_seconds = self.core.cfg.lock().unwrap().f64("speakers", "min_seconds") as f32;
-        let mut whos: Vec<Option<(String, String)>> = vec![None; parts.len()];
-        for group in voice_groups(&parts, min_seconds) {
-            let a = ((parts[group.start].0 * RATE as f32) as usize).min(chunk.audio.len());
-            let b = ((parts[group.end - 1].1 * RATE as f32) as usize).clamp(a, chunk.audio.len());
-            let who = speakers.identify(&chunk.audio[a..b], chunk.source).unwrap_or_else(|e| {
-                log::error!("Speaker identification failed: {e:#}");
-                None
-            });
-            for w in &mut whos[group] {
-                *w = who.clone();
-            }
-        }
-        // An unclear short sentence ("Thanks.", "Great.") usually opens the next speaker's turn,
-        // so take the following sentence's voice, else the previous one, else whoever spoke last.
-        let fallback = (chunk.source.id().to_string(), chunk.source.label().to_string());
-        for i in 0..whos.len() {
-            if whos[i].is_none() {
-                let after = whos[i + 1..].iter().flatten().next().cloned();
-                let before = whos[..i].iter().rev().flatten().next().cloned();
-                whos[i] = Some(
-                    after.or(before).or_else(|| speakers.last_recent(chunk.source)).unwrap_or_else(|| fallback.clone()),
-                );
-            }
-        }
-        core.apply_merges(speakers.take_merges());
-        let mut turns: Vec<(f32, String, String, Vec<&str>)> = Vec::new();
-        for ((start, _, seg_text), who) in parts.iter().zip(whos) {
-            let (id, label) = who.unwrap();
-            match turns.last_mut() {
-                Some(t) if t.1 == id => t.3.push(seg_text),
-                _ => turns.push((*start, id, label, vec![seg_text])),
-            }
-        }
-        for (start, id, label, texts) in turns {
-            let at = chunk.start + TimeDelta::milliseconds((start * 1000.0) as i64);
-            core.write_line(at, &id, &label, &texts.join(" "), chunk.source);
+            None => write_lines(&self.core, job),
         }
     }
 
@@ -827,7 +1076,7 @@ impl Transcriber {
         self.recent_them.iter().any(|(start, end, them)| {
             chunk.start <= *end + slack
                 && *start - slack <= chunk.end()
-                && similar::TextDiff::from_chars(text.as_str(), them.to_lowercase().as_str()).ratio() > 0.6
+                && similar::TextDiff::from_chars(text.as_str(), them.as_str()).ratio() > 0.6
         })
     }
 }

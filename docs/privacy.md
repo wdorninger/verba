@@ -6,7 +6,11 @@
 
 ## On the computer
 
-- Audio is processed locally and is never written to disk or sent anywhere.
+- Audio is processed locally and never sent anywhere. It is written to disk only with *Save audio* on
+  (`<transcript>.mp3` in the transcript folder).
+- The log file records each transcript line's time, speaker and word count, not its text (the text only with
+  debug logging). Removed (redacted) paragraphs leave no text in the transcript, answers file, `.edits` file
+  or final transcript; the MP3 recording still contains the audio.
 - Transcripts, screenshots, summaries, answers, `speakers.json` and logs are stored in the application folder.
 - `speakers.json` contains voiceprints of the people you have recorded. Treat it like the transcripts.
 

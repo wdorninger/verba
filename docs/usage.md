@@ -98,9 +98,13 @@ Settings → *Stop recording after silence* (`[capture] auto_stop_minutes`, `0` 
 
 Voices are told apart automatically and labelled *Speaker 1*, *Speaker 2* and so on.
 
-- **Rename**: click a name, type the new one and press Enter (Esc cancels). Every earlier line in the window,
-  in the transcript file and in the answers context changes, and every later line of that voice uses the new
-  name, including in later sessions.
+- **Rename**: click a name, type the new one and press Enter or click *All lines* (Esc cancels). Every earlier
+  line in the window, in the transcript file and in the answers context changes, and every later line of that
+  voice uses the new name, including in later sessions.
+- **One line only**: click a name, type a name and click *This line*. Only that paragraph gets the name (in the
+  window, the transcript file and the answers context); the voice keeps its name and its voiceprint is not
+  changed. Typing a known name gives the line to that speaker. Lines without voice recognition (*Me*, *Them*)
+  offer only this.
 - **Merge**: give two voices the same name. This is the fix when one person has been split into two speakers.
 - **Forget**: Settings → *Voices* lists the known voices. *Forget* (click twice) deletes one voiceprint and
   name; *Forget all voices* deletes all of them. Lines that were already written keep their names.
@@ -114,6 +118,42 @@ known voice stay with that voice instead of starting a new "Speaker N", the pers
 the turn when it is a close call, and two "Speaker N" that turn out to be the same person are merged
 automatically (earlier lines in the window and the file are relabelled).
 
+## Editing the transcript
+
+- **Edit**: click a paragraph to change its text in place. Enter saves, Esc cancels, clicking elsewhere saves.
+  The transcript file and Claude's context follow.
+- **Vocabulary from corrections**: when an edit brings in a name or term (a capitalised word in mid-sentence,
+  or one with a digit or inner capital, such as *SAP*, *Q3*, *iPhone*), a bar offers to add it to the
+  vocabulary, so Whisper spells it right from the next sentence on. *Not now* doesn't ask again this session.
+- **Hear a moment**: with *Save audio* on, click a line's time to hear it from the recording (from just before
+  to just after the line); click again to stop. The speaker capture ignores the playback, so it isn't
+  transcribed again. The last few seconds of a running recording may not be playable yet.
+- **Remove (redact)**: right-click a paragraph → *Remove (redact)* → confirm. For 10 seconds the paragraph shows
+  as *Paragraph removed · Undo*; then (or as soon as you ask Claude, summarize, start a new transcript or quit)
+  it is removed from the window, the transcript file and Claude's context, together with Claude's questions and
+  answers about it. The final transcript made from the recording silences that stretch of audio, so the text
+  doesn't come back there. The MP3 recording itself is not changed. The log file contains only time, speaker
+  and word count of each line (the text only at debug level).
+- **Notes**: type in the field above the bottom bar and press Enter. The note is added as `[HH:MM:SS] [Note] …`
+  to the transcript, so summaries and answers see it, and to the final transcript. Notes can be edited and
+  removed like any paragraph.
+- **Bookmarks**: ⭐ in the toolbar, *Add bookmark* in the tray menu, Ctrl+Enter in the note field (the note
+  becomes "⭐ …"), or the hotkey. Summaries give bookmarked moments weight.
+
+## Hotkeys
+
+These work in any app, for example while the call app has the focus (Settings → *Appearance*, or
+`[hotkeys]`; changes apply after a restart):
+
+| Default | Action |
+|---|---|
+| Ctrl+Alt+B | Bookmark this moment (⭐) |
+| Ctrl+Alt+N | Open the window with the note field focused; after Enter (or Esc) the window is minimised again, so you are back in the call app |
+| Ctrl+Alt+S | Take a screenshot |
+| Ctrl+Alt+P | Pause / resume |
+
+A hotkey another app already uses is reported in the window and skipped.
+
 ## Screenshots
 
 - **On demand**: the camera button in the window, or *Take screenshot* in the tray menu.
@@ -122,7 +162,10 @@ automatically (earlier lines in the window and the file are relabelled).
   screenshot.
 
 Choose the screen (primary, all, or a specific one) in the same tab. Screenshots are saved in the transcript's
-folder as `screenshot_HH-MM-SS.png`, noted in the transcript and shown in the window, where a click opens them.
+folder as `screenshot_HH-MM-SS.png`, noted in the transcript and shown in the window as a thumbnail; a click
+opens the full image. The Verba window is left out of screenshots: they show what is behind it
+(`[screenshots] hide_window`). This uses Windows' capture exclusion, so screen sharing in Teams or Zoom doesn't
+show the Verba window either.
 
 ## Accuracy
 
@@ -133,6 +176,9 @@ folder as `screenshot_HH-MM-SS.png`, noted in the transcript and shown in the wi
   speech (`[whisper] use_previous_text`), which helps with sentences cut by a pause.
 - **Model**: larger models (`medium`, `large-v3-turbo`) are more accurate but slower. Try them on a saved
   recording first (Settings → *Audio* → *Transcribe a recording again*); the result shows how fast it ran.
+- **Speed vs. quality**: Settings → *Performance* has profiles (*Fastest*, *Balanced*, *Best quality*) and
+  the individual settings behind them, including switching voice recognition off and experimental speed-ups
+  ([details](configuration.md#tuning)). Live settings apply after a restart.
 
 ## Filtering
 

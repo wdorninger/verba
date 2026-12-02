@@ -96,6 +96,18 @@ Controls how audio is cut into chunks for recognition.
 | `threshold` | `0.75` | Higher is stricter: one person may be split in two (fix by giving both the same name). Lower may merge different people, which cannot be undone. |
 | `min_seconds` | `1.5` | Shorter sentences never create a new speaker; consecutive short sentences are recognised together |
 | `model` | `"wespeaker_en_voxceleb_resnet34_LM.onnx"` | Voice model from the sherpa-onnx `speaker-recongition-models` release (e.g. `nemo_en_titanet_large.onnx`). Changing it sets the named voices aside (`speakers.<model>.json`) until you switch back. |
+| `threads` | `2` | CPU threads for voiceprints |
+
+### `[experimental]`
+
+Performance options to try (Settings → *Performance*). All off is the normal behaviour.
+
+| Key | Default | Description |
+|---|---|---|
+| `int8_models` | `false` | GPU engine: use OpenVINO's int8 Whisper model (`OpenVINO/whisper-<model>-int8-ov`) where one exists, usually faster on Intel GPUs. First use downloads it; without one, the fp16 model is used. The engine badge's tooltip says "(int8)" when it runs. `--int8` / `--fp16` override it for `--transcribe` and `--final`. |
+| `parallel_diarization` | `false` | Final transcript: tell the voices apart on the CPU while Whisper runs on the GPU, instead of afterwards. `--parallel` / `--sequential` override it for `--final`. |
+| `background_voices` | `false` | Live: recognise voices on their own thread, so Whisper can start on the next piece of speech meanwhile |
+| `preview_tail_seconds` | `0` | Live preview: transcribe only the last N seconds of unfinished speech (`0` = all of it) |
 
 ### `[summary]` and `[answers]`
 
@@ -109,6 +121,19 @@ See [Summaries and answers](summaries.md#settings).
 | `auto` | `false` | Save a screenshot while recording whenever enough of the screen has changed |
 | `change_percent` | `10` | Share of the screen, in percent, that must differ from the last screenshot |
 | `check_seconds` | `2` | How often the screen is checked |
+| `hide_window` | `true` | Leave the Verba windows out of screenshots (they also don't show in screen sharing) |
+
+### `[hotkeys]`
+
+| Key | Default | Description |
+|---|---|---|
+| `bookmark` | `"Ctrl+Alt+B"` | Add a ⭐ bookmark to the transcript |
+| `note` | `"Ctrl+Alt+N"` | Open the window with the note field focused |
+| `screenshot` | `"Ctrl+Alt+S"` | Take a screenshot |
+| `pause` | `"Ctrl+Alt+P"` | Pause / resume recording |
+
+Modifiers `Ctrl`, `Alt`, `Shift`, `Win` plus one letter, digit or `F1`–`F24`; at least one modifier. Empty turns a
+hotkey off. Applied at start.
 
 ### `[ui]`
 
@@ -122,6 +147,21 @@ See [Summaries and answers](summaries.md#settings).
 | `theme` | `"system"` | `"system"`, `"light"` or `"dark"` |
 
 ## Tuning
+
+Settings → *Performance* holds the speed-related settings in one place, with profiles that set them together:
+
+| Setting | Fastest | Balanced (defaults) | Best quality |
+|---|---|---|---|
+| Whisper model (live) | `base` | `small` | `medium` |
+| Beam size | 1 | 1 | 5 |
+| Previous sentence as context | off | on | on |
+| Longest chunk / pause that ends a chunk | 8 s / 0.6 s | 15 s / 0.8 s | 20 s / 1.0 s |
+| Recognise voices | off | on (call and mic) | on (call and mic) |
+| Final transcript model | `small` | `large-v3-turbo` | `large-v3-turbo` |
+| int8 models / parallel voices / background voices | on / on / off | off / off / off | off / on / on |
+
+The profile shown is worked out from the current values; any other mix shows as *Custom*. Engine, CPU threads,
+language, vocabulary and whether a final transcript is made (Settings → *Audio*) are not part of profiles. Live settings apply after a restart.
 
 If the transcript lags behind on the GPU engine, try these in order:
 

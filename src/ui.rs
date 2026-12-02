@@ -21,14 +21,24 @@ const LANGUAGES: &[(&str, &str)] =
     &[("Auto-detect", ""), ("Deutsch", "de"), ("English", "en"), ("Français", "fr"), ("Español", "es"), ("Italiano", "it")];
 const RECORD_CALLS: &str = "Only calls";
 const RECORD_ALL: &str = "All audio";
-const FIXED_IDS: &[&str] = &["me", "them"]; // not recognised voices, so not renamable
+const FIXED_IDS: &[&str] = &["me", "them", NOTE_ID]; // not recognised voices: only single lines can be renamed
+/// Text of a bookmark note.
+const BOOKMARK: &str = "⭐ Bookmark";
+/// Speaker id of notes the user writes into the transcript.
+const NOTE_ID: &str = "note";
+/// Speaker id prefix for lines given a name by hand ("This line"), with no voiceprint behind it.
+const LINE_LABEL: &str = "label:";
 const MODELS: &[&str] = &["haiku", "sonnet", "opus"];
 const WHISPER_MODELS: &[&str] = &["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "large-v3-turbo-q5_0"];
 
 enum Entry {
-    Line { time: String, speaker_id: String, text: String },
+    /// `seconds`: how long it was spoken (0 for notes).
+    /// `start`: exact start time (`time` is to the second).
+    Line { time: String, start: chrono::NaiveTime, seconds: f32, speaker_id: String, text: String },
+    /// A paragraph just removed: shown as "removed · Undo" until the removal is carried out.
+    Removed(Box<Entry>),
     Note(String),
-    Shot { time: String, path: PathBuf },
+    Shot { time: String, path: PathBuf, thumb: Option<egui::TextureHandle> },
 }
 
 struct SpeakerUi {
@@ -58,6 +68,13 @@ struct Rename {
     focus: bool,
 }
 
+/// A paragraph's text edited in place.
+struct EditText {
+    entry: usize,
+    text: String,
+    focus: bool,
+}
+
 struct Summary {
     id: u64,
     title: String,
@@ -80,6 +97,8 @@ struct SettingsDialog {
     retx_model: String,
     retx_backend: String,
     retx_language: String,
+    /// Screen choices, listed once when the dialog opens (listing them is slow).
+    screens: Vec<(String, String)>,
 }
 
 impl SettingsDialog {
@@ -95,12 +114,15 @@ impl SettingsDialog {
             confirm_forget: false,
             confirm_voice: None,
             tab: 0,
+            screens: crate::screenshots::monitor_choices(),
         }
     }
 }
 
-const SETTINGS_TABS: [&str; 6] = ["Claude", "Transcription", "Audio", "Voices", "Screenshots", "Appearance"];
+const SETTINGS_TABS: [&str; 7] = ["Claude", "Transcription", "Audio", "Voices", "Screenshots", "Performance", "Appearance"];
 const LABEL_W: f32 = 170.0;
+/// Height of the settings tabs' content: the same for all, so Save / Cancel don't move between tabs.
+const SETTINGS_TAB_HEIGHT: f32 = 340.0;
 
 pub struct LiveApp {
     core: Arc<Core>,
@@ -124,6 +146,18 @@ pub struct LiveApp {
     on_top: bool,
     theme_mode: String,
     rename: Option<Rename>,
+    edit: Option<EditText>,
+    /// A removed paragraph that can still be undone: its entry index and when it was removed.
+    pending_removal: Option<(usize, std::time::Instant)>,
+    /// The note being typed (field above the bottom bar).
+    note: String,
+    /// Words from a correction offered for the vocabulary, and words declined this session (lowercase).
+    vocab_offer: Vec<String>,
+    vocab_declined: std::collections::HashSet<String>,
+    /// Focus the note field on the next frame (note hotkey).
+    focus_note: bool,
+    /// The note hotkey opened the window from another app: minimise again after the note.
+    note_return: bool,
     settings: Option<SettingsDialog>,
     summaries: Vec<Summary>,
     next_summary: u64,
@@ -134,6 +168,42 @@ pub struct LiveApp {
     focus_session: bool,
     /// The last final transcript made in this session (menu: Open final transcript).
     last_final: Option<PathBuf>,
+    /// When the windows were last marked to be left out of screenshots (and `has_audio` refreshed).
+    exclusion_checked: std::time::Instant,
+    /// The current transcript has a recording, so a line's time can be clicked to hear it.
+    has_audio: bool,
+}
+
+/// Names and terms a correction introduced, worth adding to the Whisper vocabulary: new words (not in the old
+/// text) that are capitalised other than at the start of a sentence, or contain a digit or an inner capital
+/// ("SAP", "Kubernetes", "Q3", "iPhone"). Words already in `vocabulary` (comma-separated) are left out.
+fn vocabulary_candidates(old: &str, new: &str, vocabulary: &str) -> Vec<String> {
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'').to_string();
+    // Old words count as they were written ("rakesh" corrected to "Rakesh" is new); the vocabulary ignores case.
+    let old_words: std::collections::HashSet<String> = old.split_whitespace().map(clean).collect();
+    let in_vocabulary: std::collections::HashSet<String> = vocabulary.split(',').map(|v| v.trim().to_lowercase()).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut sentence_start = true;
+    for raw in new.split_whitespace() {
+        let w = clean(raw);
+        let starts_sentence = sentence_start;
+        sentence_start = raw.ends_with(['.', '?', '!', ':']);
+        if w.chars().count() < 2 || old_words.contains(&w) || in_vocabulary.contains(&w.to_lowercase()) || out.iter().any(|o| o.eq_ignore_ascii_case(&w)) {
+            continue;
+        }
+        let capital = w.chars().next().is_some_and(char::is_uppercase);
+        let inner_capital = w.chars().skip(1).any(char::is_uppercase);
+        let digit = w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic);
+        if (capital && !starts_sentence) || inner_capital || digit {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Collapses whitespace and line breaks: one paragraph is one line in the transcript file.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Case-insensitive matches as byte ranges.
@@ -236,6 +306,13 @@ impl LiveApp {
             on_top,
             theme_mode,
             rename: None,
+            edit: None,
+            pending_removal: None,
+            note: String::new(),
+            vocab_offer: Vec::new(),
+            vocab_declined: Default::default(),
+            focus_note: false,
+            note_return: false,
             settings: None,
             summaries: Vec::new(),
             next_summary: 1,
@@ -244,7 +321,20 @@ impl LiveApp {
             session_editing: false,
             focus_session: true,
             last_final: None,
+            exclusion_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            has_audio: false,
         };
+        if let Some((tray, _)) = &app.tray {
+            let bindings = {
+                let c = app.core.cfg.lock().unwrap();
+                crate::hotkeys::HOTKEYS.iter().map(|(key, action, _)| (c.str("hotkeys", key), *action)).collect()
+            };
+            let core = app.core.clone();
+            crate::hotkeys::start(bindings, tray.sender(), cc.egui_ctx.clone(), move |problem| {
+                log::warn!("{problem}");
+                core.ui.send(UiEvent::Note(problem));
+            });
+        }
         app.apply_theme(&cc.egui_ctx);
         if on_top {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
@@ -273,6 +363,7 @@ impl LiveApp {
         match id {
             "me" => p.me,
             "them" => p.them,
+            NOTE_ID => p.note,
             _ => p.speakers[self.speakers.get(id).map_or(0, |s| s.color_index) % p.speakers.len()],
         }
     }
@@ -287,17 +378,21 @@ impl LiveApp {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.events.try_recv() {
             match e {
-                UiEvent::Line { time, speaker_id, label, text } => {
-                    let count = self.speakers.keys().filter(|k| !FIXED_IDS.contains(&k.as_str())).count();
-                    let sp = self.speakers.entry(speaker_id.clone()).or_insert(SpeakerUi { name: label.clone(), color_index: count });
-                    sp.name = label; // renamed elsewhere (or merged)
-                    self.entries.push(Entry::Line { time, speaker_id, text });
+                UiEvent::Line { time, start, seconds, speaker_id, label, text } => {
+                    self.ensure_speaker(&speaker_id, &label); // the name may have changed elsewhere (rename, merge)
+                    self.entries.push(Entry::Line { time, start, seconds, speaker_id, text });
                 }
                 UiEvent::Partial { label, text } => {
                     self.partials.insert(label, text);
                 }
                 UiEvent::Note(n) => self.entries.push(Entry::Note(n)),
-                UiEvent::Screenshot { time, path } => self.entries.push(Entry::Shot { time, path }),
+                UiEvent::Screenshot { time, path, thumb } => {
+                    let thumb = thumb.map(|(size, rgba)| {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        ctx.load_texture(format!("shot {}", path.display()), image, egui::TextureOptions::LINEAR)
+                    });
+                    self.entries.push(Entry::Shot { time, path, thumb });
+                }
                 UiEvent::Summarizing(b) => self.summarizing = b,
                 UiEvent::Summary { title, text, path } => {
                     self.summarizing = false;
@@ -333,19 +428,33 @@ impl LiveApp {
                 TrayAction::Show => Self::show_window(ctx),
                 TrayAction::Pause => self.core.toggle_pause(),
                 TrayAction::CallsOnly => self.core.set_calls_only(!self.core.calls_only.load(Ordering::Relaxed)),
-                TrayAction::Summarize => self.core.summarize(None, false),
+                TrayAction::Summarize => {
+                    self.commit_removal();
+                    self.core.summarize(None, false);
+                }
                 TrayAction::Screenshot => crate::screenshots::capture_now(self.core.clone()),
+                TrayAction::Bookmark => self.add_note_text(BOOKMARK.to_string()),
+                TrayAction::Note => {
+                    // From a hotkey: after the note, give the focus back to the app the user came from.
+                    self.note_return = !ctx.input(|i| i.viewport().focused.unwrap_or(false));
+                    self.focus_note = true;
+                    Self::show_window(ctx);
+                }
                 TrayAction::NewTranscript => self.new_transcript(),
                 TrayAction::OpenTranscript => self.core.open_transcript(),
                 TrayAction::OpenFolder => self.core.open_folder(),
                 TrayAction::RestartAudio => self.core.capture.restart(),
-                TrayAction::Quit => crate::tray::quit(&self.core),
+                TrayAction::Quit => {
+                    self.commit_removal();
+                    crate::tray::quit(&self.core);
+                }
             }
         }
     }
 
     // ------------------------------------------------------------------ actions
     fn clear(&mut self) {
+        self.commit_removal();
         self.entries.clear();
         self.heights.clear();
         self.partials.clear();
@@ -361,13 +470,14 @@ impl LiveApp {
         let mut out = String::new();
         for e in &self.entries {
             match e {
-                Entry::Line { time, speaker_id, text } => {
+                Entry::Line { time, speaker_id, text, .. } => {
                     let name = self.speakers.get(speaker_id).map_or("?", |s| s.name.as_str());
                     out.push_str(&format!("[{time}] [{name}] {text}\n"));
                 }
+                Entry::Removed(_) => {}
                 Entry::Note(n) => out.push_str(&format!("{n}\n")),
-                Entry::Shot { time, path } => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                Entry::Shot { time, path, .. } => {
+                    let name = crate::file_name(&path);
                     out.push_str(&format!("[{time}] [Screenshot] {name}\n"));
                 }
             }
@@ -559,6 +669,9 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                 if ui.button("A−").clicked() {
                     self.zoom(-1.0);
                 }
+                if ui.button("⭐").on_hover_text("Bookmark this moment (also Ctrl+Enter in the note field, and a hotkey: Settings → Appearance)").clicked() {
+                    self.add_note_text(BOOKMARK.to_string());
+                }
                 if ui.button(theme::icon(theme::ICON_CAMERA, "📷")).on_hover_text("Take a screenshot (screen and auto mode: Settings → Screenshots)").clicked() {
                     crate::screenshots::capture_now(self.core.clone());
                 }
@@ -606,6 +719,73 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
         }
     }
 
+    /// Field for written notes; Enter adds the note to the transcript. Above it, after a correction, the offer
+    /// to add new names and terms to the vocabulary.
+    fn note_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.vocab_offer.is_empty() {
+            let words = self.vocab_offer.iter().map(|w| format!("“{w}”")).collect::<Vec<_>>().join(", ");
+            let mut done = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Add {words} to the vocabulary, so Whisper spells it like this?"));
+                if ui.button("Add").clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Not now").clicked() {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => {
+                    let current = self.core.cfg.lock().unwrap().str("whisper", "vocabulary");
+                    let current = current.trim().trim_end_matches(',').trim();
+                    let added = self.vocab_offer.join(", ");
+                    let value = if current.is_empty() { added } else { format!("{current}, {added}") };
+                    self.core.apply_settings(vec![("whisper.vocabulary".into(), Value::String(value))]);
+                    self.vocab_offer.clear();
+                }
+                Some(false) => {
+                    self.vocab_declined.extend(self.vocab_offer.drain(..).map(|w| w.to_lowercase()));
+                }
+                None => {}
+            }
+            ui.add_space(4.0);
+        }
+        let id = Id::unique("note_field");
+        // Ctrl+Enter: the note as a bookmark (⭐). Taken before the field sees the key.
+        let bookmark = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.note)
+                .id(id)
+                .hint_text("✎ Write a note into the transcript (Enter adds it, Ctrl+Enter as a ⭐ bookmark)")
+                .desired_width(f32::INFINITY),
+        );
+        if self.focus_note {
+            resp.request_focus();
+            self.focus_note = false;
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if bookmark || enter {
+            let text = one_line(&self.note);
+            self.note.clear();
+            if bookmark {
+                self.add_note_text(if text.is_empty() { BOOKMARK.to_string() } else { format!("⭐ {text}") });
+            } else {
+                self.add_note_text(text);
+            }
+            if self.note_return {
+                // Opened by the note hotkey: back to the call app.
+                self.note_return = false;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            } else {
+                resp.request_focus();
+            }
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) && self.note_return {
+            self.note_return = false;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+    }
+
     fn bottom_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             let mut claude = self.claude_on;
@@ -622,6 +802,7 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             let label = if self.summarizing { "Summarizing…" } else { "Summarize" };
             if accent_button(ui, label, p, self.claude_on && !self.summarizing).clicked() {
                 self.summarizing = true;
+                self.commit_removal();
                 self.core.summarize(None, false);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -653,7 +834,15 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
     }
 
     /// One transcript entry; returns a rename request or an "ask Claude" request.
-    fn entry_ui(&self, ui: &mut egui::Ui, index: usize, p: &Palette, actions: &mut Vec<EntryAction>, rename: &mut Option<Rename>) {
+    fn entry_ui(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        p: &Palette,
+        actions: &mut Vec<EntryAction>,
+        rename: &mut Option<Rename>,
+        edit: &mut Option<EditText>,
+    ) {
         match &self.entries[index] {
             Entry::Note(n) => {
                 ui.add_space(10.0);
@@ -661,10 +850,24 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                     ui.label(RichText::new(n).font(FontId::new(self.px(), theme::italic())).color(p.note));
                 });
             }
-            Entry::Shot { time, path } => {
+            Entry::Shot { time, path, thumb } => {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let name = crate::file_name(&path);
+                    if let Some(tex) = thumb {
+                        // Thumbnail, at most 360 px wide (less in a narrow window); click opens the full image.
+                        let [w, h] = tex.size();
+                        let width = (w as f32).min(360.0).min(ui.available_width() - 20.0).max(60.0);
+                        let size = egui::vec2(width, width * h as f32 / w.max(1) as f32);
+                        let img = ui.add(egui::Image::new((tex.id(), size)).corner_radius(4.0).sense(Sense::click()));
+                        ui.painter().rect_stroke(img.rect, 4.0, egui::Stroke::new(1.0, p.muted.gamma_multiply(0.5)), egui::StrokeKind::Outside);
+                        if img.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if img.on_hover_text(&name).clicked() {
+                            crate::shell_open(path);
+                        }
+                    }
                     let link = ui.add(
                         Label::new(RichText::new(format!("📷  Screenshot {time}")).font(FontId::new(self.px(), theme::italic())).color(p.accent))
                             .sense(Sense::click()),
@@ -677,17 +880,28 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                     }
                 });
             }
-            Entry::Line { time, speaker_id, text } => {
+            Entry::Removed(_) => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Paragraph removed").font(FontId::new(self.px(), theme::italic())).color(p.note));
+                    if ui.link("Undo").on_hover_text("Put it back (possible for 10 seconds)").clicked() {
+                        actions.push(EntryAction::Undo);
+                    }
+                });
+            }
+            Entry::Line { time, speaker_id, text, .. } => {
                 let name = self.speakers.get(speaker_id).map_or("?", |s| s.name.as_str()).to_string();
-                let renamable = !FIXED_IDS.contains(&speaker_id.as_str());
+                // Recognised voices can be renamed everywhere; every line can be given to another name.
+                let voice = !FIXED_IDS.contains(&speaker_id.as_str());
+                let note = speaker_id == NOTE_ID;
                 let avatar = (self.px() * 1.75).round();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avatar, avatar), if renamable { Sense::click() } else { Sense::hover() });
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avatar, avatar), if note { Sense::hover() } else { Sense::click() });
                     // Avatars keep the saturated light-theme colours so white initials stay readable.
                     let fill = self.speaker_color(speaker_id, &theme::LIGHT);
                     ui.painter().circle_filled(rect.center(), avatar / 2.0, fill);
-                    let initials = theme::initials(&name);
+                    let initials = if note { "✎".to_string() } else { theme::initials(&name) };
                     let size = avatar * if initials.chars().count() <= 2 { 0.42 } else { 0.34 };
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, initials, FontId::new(size, theme::bold()), Color32::WHITE);
                     ui.add_space(4.0);
@@ -705,41 +919,108 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                                 edit.request_focus();
                                 r.focus = false;
                             }
+                            // Clicking a button also takes the focus from the field in the same frame, so decide
+                            // after both are drawn: "This line" wins over the focus loss.
+                            let all = voice
+                                && ui
+                                    .small_button("All lines")
+                                    .on_hover_text("Rename this voice everywhere (Enter); an existing name merges both voices")
+                                    .clicked();
+                            let one = ui
+                                .small_button("This line")
+                                .on_hover_text("Give only this paragraph to that name; the voice keeps its name")
+                                .clicked();
                             if ui.input(|i| i.key_pressed(Key::Escape)) {
                                 actions.push(EntryAction::CancelRename);
-                            } else if edit.lost_focus() {
-                                actions.push(EntryAction::CommitRename);
+                            } else if one {
+                                actions.push(EntryAction::CommitRename { only_line: true });
+                            } else if all || edit.lost_focus() {
+                                actions.push(EntryAction::CommitRename { only_line: !voice });
                             }
+                        }
+                        None if note => {
+                            ui.label(RichText::new(&name).font(font).color(self.speaker_color(speaker_id, p)));
                         }
                         None => {
                             let label = ui.add(
                                 Label::new(RichText::new(&name).font(font).color(self.speaker_color(speaker_id, p)))
-                                    .sense(if renamable { Sense::click() } else { Sense::hover() })
+                                    .sense(Sense::click())
                                     .selectable(false),
                             );
-                            if renamable {
-                                if label.hovered() || resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::Text);
-                                }
-                                let clicked = resp.clicked() || label.on_hover_text("Click to rename").clicked();
-                                if clicked {
-                                    actions.push(EntryAction::Rename(index, speaker_id.clone(), name.clone()));
-                                }
+                            if label.hovered() || resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Text);
+                            }
+                            let tip = if voice { "Click to rename" } else { "Click to give this line a name" };
+                            if resp.clicked() || label.on_hover_text(tip).clicked() {
+                                actions.push(EntryAction::Rename(index, speaker_id.clone(), name.clone()));
                             }
                         }
                     }
-                    ui.label(RichText::new(time).size((self.px() - 2.0).max(9.0)).color(p.muted));
+                    let time_text = RichText::new(time).size((self.px() - 2.0).max(9.0)).color(p.muted);
+                    if self.has_audio && !note {
+                        // With a recording: click the time to hear that moment (again to stop).
+                        let t = ui.add(Label::new(time_text).sense(Sense::click()).selectable(false));
+                        if t.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if t.on_hover_text("Play this moment of the recording (click again to stop)").clicked() {
+                            let seconds = match &self.entries[index] {
+                                Entry::Line { seconds, .. } => *seconds,
+                                _ => 0.0,
+                            };
+                            actions.push(EntryAction::Play(time.clone(), seconds));
+                        }
+                    } else {
+                        ui.label(time_text);
+                    }
                 });
                 let indent = avatar + 12.0;
                 egui::Frame::NONE.inner_margin(Margin { left: indent as i8, ..Default::default() }).show(ui, |ui| {
+                    if let Some(e) = edit.as_mut().filter(|e| e.entry == index) {
+                        // Editing the text in place: Enter saves, Shift+Enter breaks the line, Esc cancels,
+                        // clicking elsewhere saves. Enter is taken before the field sees it.
+                        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                        let field = ui.add(
+                            egui::TextEdit::multiline(&mut e.text)
+                                .font(FontId::new(self.px(), FontFamily::Proportional))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(1),
+                        );
+                        if e.focus {
+                            field.request_focus();
+                            e.focus = false;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            actions.push(EntryAction::CancelEdit);
+                        } else if (enter && field.has_focus()) || field.lost_focus() {
+                            actions.push(EntryAction::CommitEdit);
+                        }
+                        return;
+                    }
                     let resp = ui.add(Label::new(self.body_job(text, index, p)).wrap().sense(Sense::click()));
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Text);
+                    }
+                    if resp.clicked() {
+                        actions.push(EntryAction::Edit(index));
+                    }
                     resp.context_menu(|ui| {
                         if ui.add_enabled(self.claude_on, egui::Button::new("✦ Ask Claude about this")).clicked() {
                             actions.push(EntryAction::Ask(time.clone(), name.clone(), text.clone()));
                         }
+                        if ui.button("✏ Edit").clicked() {
+                            actions.push(EntryAction::Edit(index));
+                        }
                         if ui.button("Copy").clicked() {
                             ui.ctx().copy_text(text.clone());
                         }
+                        ui.separator();
+                        // Two steps, so a slip of the mouse doesn't delete anything.
+                        ui.menu_button("🗑 Remove (redact)", |ui| {
+                            if ui.button("Remove this paragraph from the window and the transcript file").clicked() {
+                                actions.push(EntryAction::Remove(index));
+                            }
+                        });
                     });
                 });
             }
@@ -764,6 +1045,7 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
         self.heights.resize(self.entries.len(), f32::NAN);
         let mut actions = Vec::new();
         let mut rename = self.rename.take();
+        let mut edit = self.edit.take();
         egui::Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                 let origin = ui.min_rect().top();
@@ -771,13 +1053,13 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                     let top = ui.cursor().top() - origin;
                     let h = self.heights[i];
                     let target = self.scroll_to == Some(i);
-                    let editing = rename.as_ref().is_some_and(|r| r.entry == i);
+                    let editing = rename.as_ref().is_some_and(|r| r.entry == i) || edit.as_ref().is_some_and(|e| e.entry == i);
                     // Off-screen entries with a known height only reserve their space.
                     if !h.is_nan() && !target && !editing && (top + h < viewport.min.y - 300.0 || top > viewport.max.y + 300.0) {
                         ui.allocate_space(egui::vec2(ui.available_width(), h));
                         continue;
                     }
-                    let resp = ui.scope(|ui| self.entry_ui(ui, i, p, &mut actions, &mut rename)).response;
+                    let resp = ui.scope(|ui| self.entry_ui(ui, i, p, &mut actions, &mut rename, &mut edit)).response;
                     self.heights[i] = resp.rect.height();
                     if target {
                         ui.scroll_to_rect(resp.rect, Some(Align::Center));
@@ -797,16 +1079,44 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             });
         });
         self.rename = rename;
+        self.edit = edit;
         for a in actions {
             match a {
                 EntryAction::Rename(entry, id, name) => self.rename = Some(Rename { entry, speaker_id: id, name, focus: true }),
                 EntryAction::CancelRename => self.rename = None,
-                EntryAction::CommitRename => {
+                EntryAction::CommitRename { only_line } => {
                     if let Some(r) = self.rename.take() {
-                        self.apply_rename(&r.speaker_id, &r.name);
+                        if only_line {
+                            self.apply_line_rename(r.entry, &r.name);
+                        } else {
+                            self.apply_rename(&r.speaker_id, &r.name);
+                        }
+                    }
+                }
+                EntryAction::Edit(entry) => {
+                    if let Some(Entry::Line { text, .. }) = self.entries.get(entry) {
+                        self.edit = Some(EditText { entry, text: text.clone(), focus: true });
+                    }
+                }
+                EntryAction::CancelEdit => self.edit = None,
+                EntryAction::CommitEdit => {
+                    if let Some(e) = self.edit.take() {
+                        self.apply_edit(e.entry, &e.text);
+                    }
+                }
+                EntryAction::Remove(entry) => {
+                    self.remove_entry(entry);
+                    break; // later actions refer to indices that may have moved
+                }
+                EntryAction::Undo => self.undo_removal(),
+                EntryAction::Play(time, seconds) => {
+                    let at = chrono::NaiveTime::parse_from_str(&time, "%H:%M:%S");
+                    if let (Some(audio), Ok(at)) = (self.core.writer.audio_path(), at) {
+                        crate::playback::toggle(self.core.clone(), audio, at, seconds as f64);
                     }
                 }
                 EntryAction::Ask(time, label, text) => {
+                    self.commit_removal(); // a removed paragraph must not reach Claude
                     self.answers_visible = true;
                     self.core.ask(&time, &label, &text);
                 }
@@ -848,21 +1158,181 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
     /// Names a voice (an existing name merges both) and updates every line already shown.
     fn apply_rename(&mut self, speaker_id: &str, name: &str) {
         let name = name.trim();
-        if name.is_empty() || self.speakers.get(speaker_id).is_some_and(|s| s.name == name) {
+        let old_name = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
+        if name.is_empty() || old_name == name {
+            return;
+        }
+        if speaker_id.starts_with(LINE_LABEL) {
+            // Lines named by hand have no voice behind them: relabel them (or hand them to a known speaker).
+            let (target, final_name) = self.speaker_for_name(name, speaker_id);
+            self.core.relabel_lines(&old_name, &final_name);
+            self.relabel(speaker_id, &target, final_name);
             return;
         }
         let Some((_, surviving, final_name)) = self.core.rename_speaker(speaker_id, name) else { return };
-        self.relabel(speaker_id, &surviving, final_name);
+        self.relabel(speaker_id, &surviving, final_name.clone());
+        // Single lines given this name earlier now belong to the voice as well.
+        let lower = final_name.to_lowercase();
+        let same: Vec<(String, String)> = self
+            .speakers
+            .iter()
+            .filter(|(id, s)| id.starts_with(LINE_LABEL) && s.name.to_lowercase() == lower)
+            .map(|(id, s)| (id.clone(), s.name.clone()))
+            .collect();
+        for (id, label) in same {
+            if label != final_name {
+                self.core.relabel_lines(&label, &final_name);
+            }
+            self.relabel(&id, &surviving, final_name.clone());
+        }
+    }
+
+    /// The window's entry for a speaker, created with the next colour if new; its name is set to `name`.
+    fn ensure_speaker(&mut self, id: &str, name: &str) -> &mut SpeakerUi {
+        let count = self.speakers.keys().filter(|k| !FIXED_IDS.contains(&k.as_str())).count();
+        let sp = self.speakers.entry(id.to_string()).or_insert_with(|| SpeakerUi { name: String::new(), color_index: count });
+        if sp.name != name {
+            sp.name = name.to_string();
+        }
+        sp
+    }
+
+    /// One entry changed: only it is measured again on the next frame.
+    fn invalidate(&mut self, entry: usize) {
+        if let Some(h) = self.heights.get_mut(entry) {
+            *h = f32::NAN;
+        }
+    }
+
+    /// A paragraph's text edited in place; an emptied paragraph is left as it was (Remove redacts).
+    fn apply_edit(&mut self, entry: usize, new_text: &str) {
+        // One paragraph is one line in the file: line breaks typed with Shift+Enter become spaces there.
+        let new_text = one_line(new_text);
+        let Some(Entry::Line { time, speaker_id, text, .. }) = self.entries.get(entry) else { return };
+        if new_text.is_empty() || new_text == *text {
+            return;
+        }
+        let label = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
+        self.core.edit_line(time, &label, text, &new_text);
+        // A corrected name or term: offer it for the vocabulary, so later sentences get it right.
+        let vocabulary = self.core.cfg.lock().unwrap().str("whisper", "vocabulary");
+        let offer: Vec<String> = vocabulary_candidates(text, &new_text, &vocabulary)
+            .into_iter()
+            .filter(|w| !self.vocab_declined.contains(&w.to_lowercase()))
+            .collect();
+        if !offer.is_empty() {
+            self.vocab_offer = offer;
+        }
+        if let Some(Entry::Line { text, .. }) = self.entries.get_mut(entry) {
+            *text = new_text;
+        }
+        self.invalidate(entry);
+    }
+
+    /// Remove (redact): the paragraph is replaced by "removed · Undo"; the removal itself is carried out
+    /// after 10 s or earlier when needed (`commit_removal`).
+    fn remove_entry(&mut self, mut entry: usize) {
+        if let Some(gone) = self.commit_removal() {
+            if gone < entry {
+                entry -= 1;
+            }
+        }
+        if !matches!(self.entries.get(entry), Some(Entry::Line { .. })) {
+            return;
+        }
+        let line = std::mem::replace(&mut self.entries[entry], Entry::Note(String::new()));
+        self.entries[entry] = Entry::Removed(Box::new(line));
+        self.pending_removal = Some((entry, std::time::Instant::now()));
+        self.rename = None;
+        self.edit = None;
+        self.current_match = None;
+        self.invalidate(entry);
+    }
+
+    /// Puts the paragraph waiting for removal back.
+    fn undo_removal(&mut self) {
+        let Some((entry, _)) = self.pending_removal.take() else { return };
+        if let Some(Entry::Removed(_)) = self.entries.get(entry) {
+            if let Entry::Removed(line) = std::mem::replace(&mut self.entries[entry], Entry::Note(String::new())) {
+                self.entries[entry] = *line;
+            }
+            self.invalidate(entry);
+        }
+    }
+
+    /// Carries out a pending removal: gone from the window, the transcript file, Claude's context, and Claude's
+    /// questions and answers about it (and noted for the final transcript). Returns the index it had.
+    fn commit_removal(&mut self) -> Option<usize> {
+        let (entry, _) = self.pending_removal.take()?;
+        let Some(Entry::Removed(line)) = self.entries.get(entry) else { return None };
+        if let Entry::Line { time, start, seconds, speaker_id, text } = line.as_ref() {
+            let label = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
+            self.core.remove_line(time, *start, *seconds, &label, text);
+            let time = time.clone();
+            self.cards.retain(|c| !(c.time == time && c.label == label));
+        }
+        self.entries.remove(entry);
+        self.heights.clear();
+        self.rename = None;
+        self.edit = None;
+        self.current_match = None;
+        Some(entry)
+    }
+
+    /// Adds a note to the transcript (window and file).
+    fn add_note_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let time = self.core.add_note(&text);
+        self.ensure_speaker(NOTE_ID, crate::app::NOTE_LABEL);
+        let start = chrono::Local::now().time();
+        self.entries.push(Entry::Line { time, start, seconds: 0.0, speaker_id: NOTE_ID.to_string(), text });
+    }
+
+    /// "This line": gives one paragraph to another name, without touching the voice it was identified as.
+    fn apply_line_rename(&mut self, entry: usize, name: &str) {
+        let name = name.trim();
+        let Some(Entry::Line { time, speaker_id, text, .. }) = self.entries.get(entry) else { return };
+        let old_name = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
+        if name.is_empty() || old_name == name {
+            return;
+        }
+        let (time, text) = (time.clone(), text.clone());
+        let (target, final_name) = self.speaker_for_name(name, "");
+        if final_name == old_name {
+            return;
+        }
+        self.core.rename_line(&time, &old_name, &text, &final_name);
+        self.ensure_speaker(&target, &final_name);
+        if let Some(Entry::Line { speaker_id, .. }) = self.entries.get_mut(entry) {
+            *speaker_id = target;
+        }
+        self.invalidate(entry);
+    }
+
+    /// The speaker a typed name refers to (case-insensitive): a known voice, a speaker in the window, or a new
+    /// label for lines named by hand. `except` is left out of the search.
+    fn speaker_for_name(&self, name: &str, except: &str) -> (String, String) {
+        let lower = name.to_lowercase();
+        let voice = self
+            .core
+            .speakers
+            .as_ref()
+            .and_then(|s| s.list().into_iter().find(|(id, n, _)| id != except && n.to_lowercase() == lower));
+        if let Some((id, n, _)) = voice {
+            return (id, n);
+        }
+        let shown = self.speakers.iter().filter(|(id, _)| id.as_str() != except && id.as_str() != NOTE_ID).find(|(_, s)| s.name.to_lowercase() == lower);
+        if let Some((id, s)) = shown {
+            return (id.clone(), s.name.clone());
+        }
+        (format!("{LINE_LABEL}{name}"), name.to_string())
     }
 
     /// Shows the survivor's name (and colour) on every line of `old_id`, after a rename or a merge.
     fn relabel(&mut self, old_id: &str, surviving: &str, final_name: String) {
-        let survivor_color = {
-            let count = self.speakers.keys().filter(|k| !FIXED_IDS.contains(&k.as_str())).count();
-            let s = self.speakers.entry(surviving.to_string()).or_insert(SpeakerUi { name: final_name.clone(), color_index: count });
-            s.name = final_name.clone();
-            s.color_index
-        };
+        let survivor_color = self.ensure_speaker(surviving, &final_name).color_index;
         if surviving != old_id {
             // Merged: earlier lines of this voice now belong to the survivor.
             for e in &mut self.entries {
@@ -927,8 +1397,8 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                 ui.label(RichText::new(t).size(11.0).color(p.muted));
             };
 
-            // Tabs
-            ui.horizontal(|ui| {
+            // Tabs (wrapped: seven don't fit in one row)
+            ui.horizontal_wrapped(|ui| {
                 for (i, name) in SETTINGS_TABS.iter().enumerate() {
                     let on = d.tab == i;
                     let text = RichText::new(*name).color(if on { p.text } else { p.muted });
@@ -939,9 +1409,11 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             });
             ui.separator();
 
-            ui.vertical(|ui| {
-                ui.set_min_height(256.0); // the tallest tab (Claude), so switching tabs doesn't resize the dialog
-                match d.tab {
+            // Every tab gets the same height (scrolling when it holds more), so the dialog keeps its size and
+            // Save / Cancel stay at the bottom.
+            let tab = d.tab;
+            egui::ScrollArea::vertical().id_salt(("settings_tab", tab)).max_height(SETTINGS_TAB_HEIGHT).min_scrolled_height(SETTINGS_TAB_HEIGHT).auto_shrink([false, false]).show(ui, |ui| {
+                match tab {
                     0 => {
                         let models: Vec<(&str, &str)> = MODELS.iter().map(|m| (*m, *m)).collect();
                         toggle(ui, v, "summary.enabled", "Allow Claude usage (summaries and answers)");
@@ -990,21 +1462,14 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                                 v.insert("capture.auto_stop_minutes".into(), Value::Integer(m));
                             }
                         });
-                        let wm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
-                        choice(ui, v, "whisper.model", "Whisper model", &wm);
-                        choice(ui, v, "whisper.backend", "Run on", &[("gpu", "Intel GPU (OpenVINO)"), ("cpu", "CPU (whisper.cpp)")]);
-                        ui.horizontal(|ui| {
-                            ui.add_space(LABEL_W + 8.0);
-                            hint(ui, "model and engine change after a restart");
-                        });
+                        ui.add_space(6.0);
+                        hint(ui, "Whisper model, engine and speed settings: Performance tab.");
                     }
                     2 => {
                         toggle(ui, v, "recording.save_audio", "Save audio as MP3 in the transcript folder");
                         hint(ui, "Left channel = your microphone, right = the speakers. Nothing is saved while paused.");
                         toggle(ui, v, "final.auto", "Final transcript after each recording");
-                        let fm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
-                        choice(ui, v, "final.model", "Final transcript model", &fm);
-                        hint(ui, "A bigger model and voices decided over the whole call: <transcript>_final.txt. Waits while a call is talking.");
+                        hint(ui, "A bigger model (Performance tab) and voices decided over the whole call: <transcript>_final.txt. Waits while a call is talking.");
                         ui.add_space(10.0);
                         ui.label(RichText::new("Transcribe a recording again").strong());
                         hint(ui, "To compare models and engines: the text is saved next to the recording and opened.");
@@ -1021,7 +1486,7 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                         if let Some(f) = &d.retx_file {
                             ui.horizontal(|ui| {
                                 ui.add_space(LABEL_W + 8.0);
-                                ui.add(Label::new(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).size(12.0)).truncate())
+                                ui.add(Label::new(RichText::new(crate::file_name(&f)).size(12.0)).truncate())
                                     .on_hover_text(f.display().to_string());
                             });
                         }
@@ -1056,12 +1521,13 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                                     backend: d.retx_backend.clone(),
                                     language: d.retx_language.clone(),
                                     vocabulary: v.get("whisper.vocabulary").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    int8: v.get("experimental.int8_models").and_then(Value::as_bool).unwrap_or(false),
                                 });
                             }
                         });
                     }
                     3 => match &voices {
-                        None => hint(ui, "Voice recognition is off ([speakers] enabled = false in config.toml)."),
+                        None => hint(ui, "Voice recognition is off (Performance → Recognise voices; applies after a restart)."),
                         Some(voices) => {
                             ui.horizontal(|ui| {
                                 label(ui, "Match threshold");
@@ -1114,12 +1580,13 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                         }
                     },
                     4 => {
-                        let screens = crate::screenshots::monitor_choices();
-                        let screens: Vec<(&str, &str)> = screens.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
+                        let screens: Vec<(&str, &str)> = d.screens.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
                         if let Some(Value::Integer(n)) = v.get("screenshots.monitor").cloned() {
                             v.insert("screenshots.monitor".into(), Value::String(n.to_string())); // a number written without quotes
                         }
                         choice(ui, v, "screenshots.monitor", "Screen to capture", &screens);
+                        toggle(ui, v, "screenshots.hide_window", "Leave Verba out of screenshots");
+                        hint(ui, "Screenshots show what is behind the Verba window. Screen sharing (Teams, Zoom) then doesn't show it either.");
                         toggle(ui, v, "screenshots.auto", "Auto screenshot when the screen changes");
                         ui.horizontal(|ui| {
                             label(ui, "Change needed");
@@ -1130,8 +1597,98 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                         });
                         hint(ui, "Auto screenshots are taken while recording, when this share of the screen differs from the last one.");
                     }
+                    5 => {
+                        // Numbers may be written as integers or floats in config.toml.
+                        let number = |ui: &mut egui::Ui, v: &mut BTreeMap<String, Value>, key: &str, text: &str, range: std::ops::RangeInclusive<f64>, decimals: usize, suffix: &str, tip: &str| {
+                            ui.horizontal(|ui| {
+                                label(ui, text);
+                                let mut n = v.get(key).and_then(|x| x.as_float().or(x.as_integer().map(|i| i as f64))).unwrap_or(*range.start());
+                                let speed = if decimals == 0 { 0.1 } else { 0.02 };
+                                let r = ui.add(egui::DragValue::new(&mut n).range(range).speed(speed).fixed_decimals(decimals).suffix(suffix));
+                                if r.on_hover_text(tip).changed() {
+                                    let scale = 10f64.powi(decimals as i32);
+                                    let value = if decimals == 0 { Value::Integer(n.round() as i64) } else { Value::Float((n * scale).round() / scale) };
+                                    v.insert(key.into(), value);
+                                }
+                            });
+                        };
+                        let heading = |ui: &mut egui::Ui, t: &str| {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t).strong());
+                        };
+                        // Profile: worked out from the values, so it shows "Custom" once anything differs.
+                        let current = crate::profiles::detect(v);
+                        let mut pick: Option<&str> = None;
+                        ui.horizontal(|ui| {
+                            label(ui, "Profile");
+                            egui::ComboBox::from_id_salt("profile").selected_text(current.map_or("Custom", |p| p.name)).width(180.0).show_ui(ui, |ui| {
+                                for prof in crate::profiles::PROFILES {
+                                    let on = current.is_some_and(|c| c.name == prof.name);
+                                    if ui.selectable_label(on, prof.name).on_hover_text(prof.description).clicked() {
+                                        pick = Some(prof.name);
+                                    }
+                                }
+                            });
+                        });
+                        if let Some(name) = pick {
+                            crate::profiles::apply(name, v);
+                        }
+                        let current = crate::profiles::detect(v);
+                        hint(ui, current.map_or("Your own mix of the settings below.", |p| p.description));
+                        hint(ui, "Live settings apply after a restart; the final transcript and re-transcribing use them right away.");
+                        {
+                            heading(ui, "Live transcription");
+                            let wm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
+                            choice(ui, v, "whisper.model", "Whisper model", &wm);
+                            choice(ui, v, "whisper.backend", "Run on", &[("gpu", "Intel GPU (OpenVINO)"), ("cpu", "CPU (whisper.cpp)")]);
+                            number(ui, v, "whisper.beam_size", "Beam size", 1.0..=5.0, 0, "", "1 = fastest (greedy); 5 = slightly more accurate, slower.");
+                            number(ui, v, "whisper.cpu_threads", "CPU threads", 0.0..=32.0, 0, "", "CPU engine only. 0 = automatic.");
+                            number(ui, v, "segmenter.max_chunk_seconds", "Longest chunk", 4.0..=28.0, 1, " s", "Continuous speech is cut after this long. Shorter = text appears sooner, more mid-sentence cuts.");
+                            number(ui, v, "segmenter.silence_seconds", "Pause that ends a chunk", 0.3..=2.0, 1, " s", "Lower = faster, but more sentences cut in the middle.");
+                            toggle(ui, v, "whisper.use_previous_text", "Use the previous sentence as context");
+                            toggle(ui, v, "ui.live_preview", "Live preview while someone speaks");
+                            number(ui, v, "experimental.preview_tail_seconds", "Preview only the last", 0.0..=15.0, 0, " s", "0 = the whole unfinished sentence. Shorter = cheaper previews on long speech.");
+
+                            heading(ui, "Voices");
+                            toggle(ui, v, "speakers.enabled", "Recognise voices (speaker names)");
+                            let mut mic = v.get("speakers.sources").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some("me")));
+                            if switch(ui, &mut mic, "Also on my microphone (people in the room)", p).changed() {
+                                let list: &[&str] = if mic { &["them", "me"] } else { &["them"] };
+                                v.insert("speakers.sources".into(), Value::Array(list.iter().map(|s| Value::String((*s).into())).collect()));
+                            }
+                            number(ui, v, "speakers.threads", "Voiceprint threads", 1.0..=8.0, 0, "", "CPU threads for voice recognition.");
+
+                            heading(ui, "Final transcript");
+                            let fm: Vec<(&str, &str)> = WHISPER_MODELS.iter().map(|m| (*m, *m)).collect();
+                            choice(ui, v, "final.model", "Final transcript model", &fm);
+                            hint(ui, "Whether one is made after each recording: Audio tab.");
+
+                            heading(ui, "Experimental");
+                            toggle(ui, v, "experimental.int8_models", "Faster int8 models on the GPU");
+                            hint(ui, "OpenVINO's int8 Whisper models where one exists (downloaded on first use), else the usual one.");
+                            toggle(ui, v, "experimental.parallel_diarization", "Final transcript: voices while the text runs");
+                            toggle(ui, v, "experimental.background_voices", "Live: recognise voices on their own thread");
+                        }
+                    }
                     _ => {
                         choice(ui, v, "ui.theme", "Theme", &[("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")]);
+                        ui.add_space(8.0);
+                        for (key, _, text) in crate::hotkeys::HOTKEYS {
+                            let k = format!("hotkeys.{key}");
+                            ui.horizontal(|ui| {
+                                label(ui, text);
+                                let mut value = v.get(&k).and_then(Value::as_str).unwrap_or("").to_string();
+                                let bad = !value.trim().is_empty() && crate::hotkeys::parse(&value).is_none();
+                                let r = ui.add(egui::TextEdit::singleline(&mut value).hint_text("off").desired_width(140.0));
+                                if bad {
+                                    ui.colored_label(p.error, "?").on_hover_text("Not understood. Example: Ctrl+Alt+B (letters, digits, F1–F24)");
+                                }
+                                if r.changed() {
+                                    v.insert(k.clone(), Value::String(value));
+                                }
+                            });
+                        }
+                        hint(ui, "Hotkeys work in any app, e.g. during a call. Changes apply after a restart.");
                     }
                 }
             });
@@ -1227,14 +1784,31 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
 
 enum EntryAction {
     Rename(usize, String, String),
-    CommitRename,
+    CommitRename { only_line: bool },
     CancelRename,
+    Edit(usize),
+    CommitEdit,
+    CancelEdit,
+    Remove(usize),
+    Undo,
+    /// Play the recording at this time of day for this many seconds.
+    Play(String, f32),
     Ask(String, String, String),
 }
 
 impl eframe::App for LiveApp {
     /// Runs even while the window is hidden, so tray clicks and new lines are always handled.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.exclusion_checked.elapsed() >= std::time::Duration::from_secs(1) {
+            // Also catches windows opened since (summaries, toasts) and a changed setting.
+            self.exclusion_checked = std::time::Instant::now();
+            crate::screenshots::exclude_own_windows(self.core.cfg.lock().unwrap().bool("screenshots", "hide_window"));
+            self.has_audio = self.core.writer.audio_path().is_some();
+        }
+        if self.pending_removal.is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(10)) {
+            self.commit_removal();
+            ctx.request_repaint();
+        }
         self.handle_tray(ctx);
         self.handle_events(ctx);
         if let Some((tray, _)) = &mut self.tray {
@@ -1262,6 +1836,7 @@ impl eframe::App for LiveApp {
                 );
             } else {
                 self.quitting = true;
+                self.commit_removal();
                 crate::tray::quit(&self.core);
             }
         }
@@ -1275,6 +1850,9 @@ impl eframe::App for LiveApp {
         });
         egui::Panel::bottom("bottom").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin { left: 14, right: 12, top: 8, bottom: 10 })).show(ui, |ui| {
             self.bottom_bar(ui, p);
+        });
+        egui::Panel::bottom("note_bar").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin { left: 14, right: 12, top: 6, bottom: 6 })).show(ui, |ui| {
+            self.note_bar(ui);
         });
         if self.answers_visible {
             egui::Panel::right("answers").resizable(true).default_size(320.0).min_size(220.0).show(ui, |ui| {
@@ -1295,6 +1873,18 @@ impl eframe::App for LiveApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corrections_offer_names_and_terms() {
+        let v = |old, new, voc| super::vocabulary_candidates(old, new, voc);
+        assert_eq!(v("We moved the import.", "We moved the SAP import.", ""), ["SAP"]);
+        assert_eq!(v("Ask rakesh about cuban eddies.", "Ask Rakesh about Kubernetes.", ""), ["Rakesh", "Kubernetes"]);
+        assert_eq!(v("Target for queue three.", "Target for Q3.", ""), ["Q3"]);
+        assert!(v("thanks", "Thanks. Great.", "").is_empty(), "capitals at a sentence start don't count");
+        assert!(v("ask rakesh", "ask Rakesh", "Rakesh, SLA").is_empty(), "already in the vocabulary");
+        assert!(v("the SAP import", "the SAP import, done", "").is_empty(), "already in the old text");
+        assert_eq!(v("an phone", "an iPhone", ""), ["iPhone"]);
+    }
+
     #[test]
     fn find_all_is_case_insensitive() {
         assert_eq!(super::find_all("Hallo hallo", "HALLO"), vec![(0, 5), (6, 11)]);

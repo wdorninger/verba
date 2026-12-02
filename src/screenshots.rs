@@ -15,6 +15,7 @@ use xcap::Monitor;
 use crate::app::{Core, State, UiEvent};
 
 const THUMB_WIDTH: u32 = 192; // change detection works on a small greyscale copy
+const PREVIEW_WIDTH: u32 = 480; // thumbnail shown in the transcript window
 const PIXEL_DELTA: i16 = 24; // grey-level difference that counts a thumbnail pixel as changed
 
 /// Choices for the "screenshots.monitor" setting: ("primary" | "all" | "1", "2", …, label).
@@ -69,12 +70,40 @@ fn save(core: &Core, img: &RgbaImage, tag: &str, reason: &str) -> Result<PathBuf
     let now = Local::now();
     let path = folder.join(format!("screenshot_{}{tag}.png", now.format("%H-%M-%S")));
     img.save(&path).with_context(|| format!("saving {}", path.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = crate::file_name(&path);
     let time = now.format("%H:%M:%S").to_string();
     core.writer.append(&format!("[{time}] [Screenshot] {name}"));
     log::info!("Screenshot ({reason}): {}", path.display());
-    core.ui.send(UiEvent::Screenshot { time, path: path.clone() });
+    let h = (img.height() as u64 * PREVIEW_WIDTH as u64 / img.width().max(1) as u64).max(1) as u32;
+    let preview = imageops::thumbnail(img, PREVIEW_WIDTH.min(img.width()), h.min(img.height()));
+    let size = [preview.width() as usize, preview.height() as usize];
+    core.ui.send(UiEvent::Screenshot { time, path: path.clone(), thumb: Some((size, preview.into_raw())) });
     Ok(path)
+}
+
+/// Leaves this app's windows out of screenshots (and out of screen sharing and recording by other apps):
+/// captures show what is behind them, as if they were not there. Applied to every top-level window of the
+/// process, so summary windows and toasts are covered too. Needs Windows 10 2004 or later.
+pub fn exclude_own_windows(exclude: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowDisplayAffinity, GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        WDA_NONE,
+    };
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == unsafe { GetCurrentProcessId() } {
+            let wanted = if lparam != 0 { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+            let mut current = 0u32;
+            if unsafe { GetWindowDisplayAffinity(hwnd, &mut current) } != 0 && current != wanted {
+                unsafe { SetWindowDisplayAffinity(hwnd, wanted) };
+            }
+        }
+        1
+    }
+    unsafe { EnumWindows(Some(each), exclude as LPARAM) };
 }
 
 /// Takes a screenshot now (button or tray), off the UI thread.
