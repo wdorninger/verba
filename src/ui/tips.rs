@@ -22,6 +22,14 @@ pub(super) fn tip(key: &str) -> &'static str {
         "summary.model" => "Claude model for summaries. Sonnet is a good balance; Opus writes the best summaries \
             of long calls but takes longer; Haiku is quickest.",
 
+        "claude.settings" => "A Claude Code settings file (JSON) used for Verba's Claude calls, e.g. a project's \
+            .claude\\settings.local.json: permissions (which tools and connections may be used without asking), \
+            environment variables (e.g. a model provider or proxy), hooks. Empty = only your normal Claude settings.",
+        "claude.mcp_config" => "MCP servers (connections such as Jira, Confluence or a database) that Claude may use for answers \
+            and summaries, in the .mcp.json format ({\"mcpServers\": {...}}). All tools of these servers are allowed, \
+            so Claude can read (and, if a server offers it, change) data there; answers can take longer. \
+            Empty = no connections.",
+
         // Transcription
         "whisper.language" => "Language spoken in the calls. A fixed language is faster and more reliable; \
             Auto-detect handles calls in changing languages (free on the GPU engine, doubles the work on the CPU).",
@@ -34,12 +42,16 @@ pub(super) fn tip(key: &str) -> &'static str {
             session doesn't keep recording. Press Resume (or a new call) to continue. 0 = never.",
 
         // Audio
+        "output.obsidian_folder" => "A folder in your Obsidian vault. Each transcript is also kept there as a note \
+            (<transcript name>.md), updated every few seconds while recording. When the final transcript is made, \
+            it replaces the note. Empty = off.",
         "recording.save_audio" => "Also saves the call as MP3 next to the transcript (left = microphone, right = speakers, \
             about 21 MB per hour). Needed for the final transcript and to hear a line by clicking its time. \
             The recording contains real people's voices: keep it private.",
         "final.auto" => "After each recording (with Save audio on), the whole call is transcribed again with a bigger model \
-            and the voices are decided over the whole call: <transcript>_final.txt. Runs in the background and waits \
-            while a call is talking; takes about as long as the call on this GPU.",
+            and the voices are decided over the whole call: <transcript>_final.txt. Queued: one at a time in the background, \
+            oldest first; a call being recorded goes first (the final transcript pauses until it is over). Takes about \
+            as long as the call on this GPU.",
         "retx.file" => "A saved recording (MP3 or WAV) to transcribe again, e.g. to compare models on the same audio.",
         "retx.model" => "Whisper model for this one transcription. Bigger models (medium, large-v3-turbo) are more accurate \
             but slower; the result shows how long it took.",

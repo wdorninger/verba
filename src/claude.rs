@@ -34,7 +34,57 @@ pub fn find_claude() -> Option<PathBuf> {
     fallback.is_file().then_some(fallback)
 }
 
-/// One non-interactive `claude -p` call without session, MCP servers or (by default) any tools.
+/// Claude Code configuration for Verba's calls (`[claude]`, Settings → Claude): an extra settings file (like a
+/// project's `.claude/settings.local.json`: permissions, env, model provider, hooks) and MCP servers
+/// (connections) Claude may use. Without them, calls run with no MCP servers and no tools beyond web search.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeSetup {
+    pub settings: Option<PathBuf>,
+    pub mcp_config: Option<PathBuf>,
+}
+
+impl ClaudeSetup {
+    pub fn from_config(cfg: &crate::config::Config) -> ClaudeSetup {
+        ClaudeSetup { settings: resolve(&cfg.str("claude", "settings")), mcp_config: resolve(&cfg.str("claude", "mcp_config")) }
+    }
+
+    /// Extra arguments for `claude`, and the MCP tools to allow (all tools of the configured servers).
+    fn args(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut args = Vec::new();
+        let mut allowed = Vec::new();
+        if let Some(s) = &self.settings {
+            anyhow::ensure!(s.is_file(), "Claude settings file not found: {} (Settings → Claude)", s.display());
+            args.extend(["--settings".to_string(), s.to_string_lossy().into_owned()]);
+        }
+        if let Some(m) = &self.mcp_config {
+            anyhow::ensure!(m.is_file(), "MCP server file not found: {} (Settings → Claude)", m.display());
+            args.extend(["--mcp-config".to_string(), m.to_string_lossy().into_owned()]);
+            allowed.extend(mcp_server_names(m)?.into_iter().map(|n| format!("mcp__{n}")));
+        }
+        Ok((args, allowed))
+    }
+}
+
+/// A configured path: empty means none; relative paths are relative to Verba's folder.
+fn resolve(path: &str) -> Option<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(path);
+    Some(if p.is_absolute() { p } else { crate::config::root().join(p) })
+}
+
+/// The server names in an MCP config file (`{"mcpServers": {"name": {...}}}`, as in `.mcp.json`).
+pub fn mcp_server_names(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let servers = json.get("mcpServers").and_then(|s| s.as_object()).with_context(|| format!("{} has no \"mcpServers\"", path.display()))?;
+    Ok(servers.keys().cloned().collect())
+}
+
+/// One non-interactive `claude -p` call without a session. Built-in tools only as listed in `tools` (none by
+/// default); MCP servers only from `setup` (none by default), whose tools are allowed.
 pub fn run_claude(
     prompt: &str,
     system_prompt: &str,
@@ -42,16 +92,18 @@ pub fn run_claude(
     timeout: Duration,
     cwd: &Path,
     tools: &[&str],
+    setup: &ClaudeSetup,
 ) -> Result<String> {
     let exe = find_claude().context("Claude Code CLI ('claude') not found. Install it or add it to PATH.")?;
+    let (extra, mcp_tools) = setup.args()?;
     let mut cmd = Command::new(exe);
     cmd.args(["-p", "--model", model, "--no-session-persistence", "--strict-mcp-config"]);
     cmd.args(["--system-prompt", system_prompt]);
-    if tools.is_empty() {
-        cmd.args(["--tools", ""]);
-    } else {
-        let list = tools.join(",");
-        cmd.args(["--tools", &list, "--allowedTools", &list]);
+    cmd.args(&extra);
+    cmd.args(["--tools", &tools.join(",")]);
+    let allowed: Vec<String> = tools.iter().map(|t| t.to_string()).chain(mcp_tools).collect();
+    if !allowed.is_empty() {
+        cmd.args(["--allowedTools", &allowed.join(",")]);
     }
     let mut child = cmd
         .current_dir(cwd)
@@ -97,7 +149,7 @@ pub fn run_claude(
 }
 
 /// Runs the CLI on the transcript and writes <transcript>_summary.md next to it.
-pub fn summarize(transcript: &Path, model: &str) -> Result<PathBuf> {
+pub fn summarize(transcript: &Path, model: &str, setup: &ClaudeSetup) -> Result<PathBuf> {
     let text = std::fs::read_to_string(transcript).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     anyhow::ensure!(!lines.is_empty(), "The transcript is still empty.");
@@ -110,10 +162,36 @@ pub fn summarize(transcript: &Path, model: &str) -> Result<PathBuf> {
         SUMMARY_TIMEOUT,
         transcript.parent().unwrap_or(Path::new(".")),
         &[],
+        setup,
     )?;
     let stem = transcript.file_stem().unwrap_or_default().to_string_lossy();
     let out = transcript.with_file_name(format!("{stem}_summary.md"));
     std::fs::write(&out, format!("# Summary of {name}\n\n{answer}\n"))?;
     log::info!("Summary written to {}", out.display());
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_servers_are_read_and_allowed() {
+        let dir = std::env::temp_dir().join(format!("verba-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = dir.join("mcp.json");
+        std::fs::write(&mcp, r#"{"mcpServers": {"jira": {"command": "x"}, "docs": {"type": "http", "url": "https://example.invalid"}}}"#).unwrap();
+        let settings = dir.join("settings.local.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let setup = ClaudeSetup { settings: Some(settings.clone()), mcp_config: Some(mcp.clone()) };
+        let (args, mut allowed) = setup.args().unwrap();
+        allowed.sort();
+        assert_eq!(allowed, ["mcp__docs", "mcp__jira"]);
+        assert!(args.windows(2).any(|w| w[0] == "--settings" && w[1] == settings.to_string_lossy()));
+        assert!(args.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == mcp.to_string_lossy()));
+        let missing = ClaudeSetup { settings: Some(dir.join("nope.json")), mcp_config: None };
+        assert!(format!("{:#}", missing.args().unwrap_err()).contains("not found"));
+        assert_eq!(ClaudeSetup::default().args().unwrap(), (Vec::new(), Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

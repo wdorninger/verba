@@ -61,7 +61,7 @@ struct Actions {
 struct Status {
     voices: Option<Vec<(String, String, bool)>>,
     retranscribing: bool,
-    finalizing: bool,
+    final_jobs: usize,
     transcripts: PathBuf,
 }
 
@@ -135,6 +135,27 @@ impl Form<'_> {
         });
     }
 
+    /// A file path with a "…" button to pick it (JSON files); empty = none.
+    fn json_file(&self, ui: &mut egui::Ui, v: &mut Values, key: &str, text: &str) {
+        let tip = tip(key);
+        ui.horizontal(|ui| {
+            self.label(ui, text, tip);
+            let mut path = v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            let r = ui.add(egui::TextEdit::singleline(&mut path).hint_text("none").desired_width(150.0)).on_hover_text(tip);
+            let mut changed = r.changed();
+            if ui.button("…").on_hover_text("Choose the file").clicked() {
+                let start = std::path::Path::new(&path).parent().filter(|d| d.is_dir()).map(PathBuf::from).unwrap_or_else(|| crate::config::root().to_path_buf());
+                if let Some(f) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_directory(start).pick_file() {
+                    path = f.to_string_lossy().into_owned();
+                    changed = true;
+                }
+            }
+            if changed {
+                v.insert(key.into(), Value::String(path.trim().to_string()));
+            }
+        });
+    }
+
     /// A number (written as an integer with `decimals` 0, else as a float; config.toml may hold either).
     fn number(&self, ui: &mut egui::Ui, v: &mut Values, key: &str, text: &str, range: std::ops::RangeInclusive<f64>, decimals: usize, suffix: &str) {
         let tip = tip(key);
@@ -163,6 +184,10 @@ fn claude_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
     f.choice(ui, v, "answers.sources", "Answer questions from", &[("all", "Everyone"), ("them", "Only others (speakers)"), ("me", "Only me (mic)")]);
     f.number(ui, v, "answers.context_lines", "Context lines per question", 5.0..=50.0, 0, "");
     f.choice(ui, v, "summary.model", "Summary model", &models);
+    f.heading(ui, "Claude Code configuration");
+    f.json_file(ui, v, "claude.settings", "Settings file");
+    f.json_file(ui, v, "claude.mcp_config", "MCP servers");
+    f.hint(ui, "Used by every summary and answer from the next one on. Without them Claude has no connections.");
 }
 
 fn transcription_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
@@ -203,7 +228,31 @@ fn audio_tab(ui: &mut egui::Ui, f: &Form, d: &mut SettingsDialog, status: &Statu
     f.toggle(ui, v, "recording.save_audio", "Save audio as MP3 in the transcript folder");
     f.hint(ui, "Left channel = your microphone, right = the speakers. Nothing is saved while paused.");
     f.toggle(ui, v, "final.auto", "Final transcript after each recording");
-    f.hint(ui, "A bigger model (Performance tab) and voices decided over the whole call: <transcript>_final.txt. Waits while a call is talking.");
+    f.hint(ui, "A bigger model (Performance tab) and voices decided over the whole call: <transcript>_final.txt. Queued and made in the background; a call being recorded goes first.");
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        f.label(ui, "Obsidian folder", tip("output.obsidian_folder"));
+        let mut text = v.get("output.obsidian_folder").and_then(Value::as_str).unwrap_or("").to_string();
+        let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("off").desired_width(220.0));
+        let mut changed = r.on_hover_text(tip("output.obsidian_folder")).changed();
+        if ui.button("Choose…").clicked() {
+            let mut dialog = rfd::FileDialog::new();
+            if !text.trim().is_empty() {
+                dialog = dialog.set_directory(text.trim());
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                text = dir.display().to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            v.insert("output.obsidian_folder".into(), Value::String(text));
+        }
+    });
+    let folder = v.get("output.obsidian_folder").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !folder.is_empty() && !std::path::Path::new(&folder).is_dir() {
+        f.hint(ui, "This folder doesn't exist: nothing is copied until it does.");
+    }
     ui.add_space(10.0);
     ui.label(RichText::new("Transcribe a recording again").strong());
     f.hint(ui, "To compare models and engines: the text is saved next to the recording and opened.");
@@ -231,9 +280,10 @@ fn audio_tab(ui: &mut egui::Ui, f: &Form, d: &mut SettingsDialog, status: &Statu
         let busy = status.retranscribing;
         let r = accent_button(ui, if busy { "Transcribing…" } else { "Transcribe" }, f.p, d.retx_file.is_some() && !busy);
         let is_mp3 = d.retx_file.as_ref().is_some_and(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3")));
-        let finalizing = status.finalizing;
-        let fin = ui.add_enabled(is_mp3 && !finalizing, egui::Button::new(if finalizing { "Final transcript…" } else { "Final transcript" }));
-        if fin.on_hover_text("Bigger model plus voices over the whole call, using the transcript next to the recording for names.").clicked() {
+        let queued = status.final_jobs;
+        let label = if queued > 0 { format!("Final transcript ({queued} in queue)") } else { "Final transcript".to_string() };
+        let fin = ui.add_enabled(is_mp3, egui::Button::new(label));
+        if fin.on_hover_text("Bigger model plus voices over the whole call, using the transcript next to the recording for names. Queued behind other final transcripts; runs in the background and waits while a call is recorded.").clicked() {
             actions.make_final = d.retx_file.clone();
         }
         if r.on_hover_text("Runs in the background; progress is shown in the status line.").clicked() {
@@ -399,7 +449,7 @@ impl LiveApp {
         let status = Status {
             voices: self.core.speakers.as_ref().map(|s| s.list()),
             retranscribing: self.core.retranscribing(),
-            finalizing: self.core.finalizing(),
+            final_jobs: self.core.final_jobs(),
             transcripts: self.core.writer.directory().clone(),
         };
         let Some(d) = &mut self.settings else { return };

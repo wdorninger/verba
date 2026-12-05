@@ -30,7 +30,11 @@ use crate::whisper::{Part, Prompt};
 #[derive(Serialize, Deserialize)]
 struct Cache {
     chunks: Vec<(usize, usize, Vec<(f32, f32)>)>,
+    /// Diarization with the voice model of caches made before `references` (the default model).
     clusters: Vec<(f64, f64, usize)>,
+    /// Diarization per voice model (file name), so the reference doesn't change with the model under test.
+    #[serde(default)]
+    references: HashMap<String, Vec<(f64, f64, usize)>>,
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -86,9 +90,62 @@ fn build_cache(cfg: &Config, audio: &[f32], speech: SpeechParams) -> Result<Cach
             chunks.push((a, b, times));
         }
     }
-    println!("diarizing the whole call (reference)…");
-    let clusters = crate::finalpass::diarize(audio, &cfg.str("speakers", "model"), cfg.f64("final", "cluster_threshold") as f32)?;
-    Ok(Cache { chunks, clusters })
+    Ok(Cache { chunks, clusters: Vec::new(), references: HashMap::new() })
+}
+
+/// The reference voices of a call: diarization with `models[0]`; with two models only the stretches both agree
+/// on (after matching their voices by overlap), so neither model's own mistakes count as the truth.
+fn reference(cfg: &Config, audio: &[f32], cache: &mut Cache, models: &[String]) -> Result<(Vec<(f64, f64, usize)>, bool)> {
+    let mut changed = false;
+    if !cache.clusters.is_empty() && !cache.references.contains_key(crate::speakers::DEFAULT_MODEL) {
+        cache.references.insert(crate::speakers::DEFAULT_MODEL.to_string(), cache.clusters.clone());
+        changed = true;
+    }
+    for m in models {
+        if !cache.references.contains_key(m) {
+            println!("  diarizing the whole call with {m} (reference)…");
+            let c = crate::finalpass::diarize(audio, m, cfg.f64("final", "cluster_threshold") as f32, &mut |_| {})?;
+            cache.references.insert(m.clone(), c);
+            changed = true;
+        }
+    }
+    let a = &cache.references[&models[0]];
+    if models.len() < 2 {
+        return Ok((a.clone(), changed));
+    }
+    Ok((agreement(a, &cache.references[&models[1]]), changed))
+}
+
+/// The stretches where two diarizations agree, labelled with the first one's voices.
+fn agreement(a: &[(f64, f64, usize)], b: &[(f64, f64, usize)]) -> Vec<(f64, f64, usize)> {
+    let mut overlap: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut pieces = Vec::new();
+    for x in a {
+        for y in b {
+            let (s, e) = (x.0.max(y.0), x.1.min(y.1));
+            if e > s {
+                *overlap.entry((x.2, y.2)).or_default() += e - s;
+                pieces.push((s, e, x.2, y.2));
+            }
+        }
+    }
+    let best = |key: &dyn Fn(&(usize, usize)) -> usize, val: &dyn Fn(&(usize, usize)) -> usize| {
+        let mut m: HashMap<usize, (usize, f64)> = HashMap::new();
+        for (k, d) in &overlap {
+            let e = m.entry(key(k)).or_insert((val(k), 0.0));
+            if *d > e.1 {
+                *e = (val(k), *d);
+            }
+        }
+        m
+    };
+    let a_to_b = best(&|k| k.0, &|k| k.1);
+    let b_to_a = best(&|k| k.1, &|k| k.0);
+    pieces
+        .into_iter()
+        .filter(|p| a_to_b.get(&p.2).map(|x| x.0) == Some(p.3) && b_to_a.get(&p.3).map(|x| x.0) == Some(p.2))
+        .map(|p| (p.0, p.1, p.2))
+        .collect()
 }
 
 /// One replay's result: (start s, end s, label) per sentence, and when the voices were named (if they were).
@@ -100,6 +157,7 @@ struct Replay {
 struct Setup<'a> {
     audio: &'a [f32],
     cache: &'a Cache,
+    reference: &'a [(f64, f64, usize)],
     model: String,
     min_seconds: f64,
     named_file: Option<PathBuf>,
@@ -120,7 +178,7 @@ fn replay(cx: &Setup, threshold: f64, embed: &mut dyn FnMut(usize, usize) -> Opt
         let at = *a as f64 / RATE as f64;
         if let (Some(t), None) = (cx.name_at, named_at) {
             if at >= t {
-                name_like_the_user(&registry, &mut out, &cx.cache.clusters);
+                name_like_the_user(&registry, &mut out, cx.reference);
                 named_at = Some(at);
             }
         }
@@ -211,36 +269,45 @@ struct Recording {
     stem: String,
     audio: Vec<f32>,
     cache: Cache,
+    reference: Vec<(f64, f64, usize)>,
     prints: HashMap<(usize, usize), Option<Vec<f32>>>,
+    /// Where `prints` are kept between runs (per voice model).
+    prints_base: PathBuf,
 }
 
-fn load(cfg: &Config, path: &str, speech: SpeechParams) -> Result<Recording> {
+fn load(cfg: &Config, path: &str, speech: SpeechParams, ref_models: &[String]) -> Result<Recording> {
     let file = Path::new(path);
     let mut channels = decode(file)?;
     let audio = channels.swap_remove(if channels.len() >= 2 { 1 } else { 0 }); // right = the call
     let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let cache_path = std::env::temp_dir().join("verba-voiceeval").join(format!("{stem}-{}.json", audio.len()));
-    let cache: Cache = match std::fs::read_to_string(&cache_path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+    let mut cache: Cache = match std::fs::read_to_string(&cache_path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
         Some(c) => c,
-        None => {
-            let c = build_cache(cfg, &audio, speech)?;
-            std::fs::create_dir_all(cache_path.parent().unwrap())?;
-            std::fs::write(&cache_path, serde_json::to_string(&c)?)?;
-            c
-        }
+        None => build_cache(cfg, &audio, speech)?,
     };
-    let refs = cache.clusters.iter().map(|c| c.2).max().map_or(0, |m| m + 1);
+    let (reference, changed) = reference(cfg, &audio, &mut cache, ref_models)?;
+    if changed || !cache_path.exists() {
+        std::fs::create_dir_all(cache_path.parent().unwrap())?;
+        std::fs::write(&cache_path, serde_json::to_string(&cache)?)?;
+    }
+    let refs = reference.iter().map(|c| c.2).collect::<std::collections::HashSet<_>>().len();
+    let covered: f64 = reference.iter().map(|c| c.1 - c.0).sum();
     let speech_s: f64 = cache.chunks.iter().flat_map(|c| c.2.iter().map(|t| (t.1 - t.0) as f64)).sum();
     println!(
-        "{stem}: {:.0} min, {:.0} min of sentences in {} chunks; reference: {refs} voice(s)",
+        "{stem}: {:.0} min, {:.0} min of sentences in {} chunks; reference: {refs} voice(s) over {:.0} min",
         audio.len() as f64 / RATE as f64 / 60.0,
         speech_s / 60.0,
-        cache.chunks.len()
+        cache.chunks.len(),
+        covered / 60.0
     );
-    Ok(Recording { stem, audio, cache, prints: HashMap::new() })
+    let prints_base = cache_path.with_extension("");
+    Ok(Recording { stem, audio, cache, reference, prints: HashMap::new(), prints_base })
 }
 
 /// `--voices a.mp3 [b.mp3 …]`: each recording is replayed and scored; the last row per threshold is the mean.
+/// `--model X`: the voice model under test (default `[speakers] model`); `--ref-model A[,B]`: the model(s) of the
+/// reference diarization (default the built-in default model; two = only where both agree).
+/// `--lab`: compares ways to learn from earlier calls (`voicelab`), each call scored with the others only.
 pub fn run(args: &[String], _first: &str) -> Result<()> {
     let cfg = Config::load();
     let speech = SpeechParams {
@@ -252,17 +319,59 @@ pub fn run(args: &[String], _first: &str) -> Result<()> {
     let start = args.iter().position(|a| a == "--voices").map_or(args.len(), |i| i + 1);
     let mut paths: Vec<&String> = args[start..].iter().take_while(|a| !a.starts_with("--")).collect();
     paths.sort_by_key(|p| crate::file_name(Path::new(p.as_str())));
-    let mut recordings = paths.iter().map(|p| load(&cfg, p, speech)).collect::<Result<Vec<_>>>()?;
+    let ref_models: Vec<String> = arg(args, "--ref-model")
+        .unwrap_or(crate::speakers::DEFAULT_MODEL)
+        .split(',')
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    println!("reference: {}", ref_models.join(" + "));
+    let mut recordings = paths.iter().map(|p| load(&cfg, p, speech, &ref_models)).collect::<Result<Vec<_>>>()?;
 
-    let model = cfg.str("speakers", "model");
+    let model = arg(args, "--model").map(str::to_string).unwrap_or_else(|| cfg.str("speakers", "model"));
+    let model = if model.trim().is_empty() { crate::speakers::DEFAULT_MODEL.to_string() } else { model };
+    println!("voice model under test: {model}");
     let embedder = Embedder::load(&model, cfg.i64("speakers", "threads") as i32)?;
+    for r in &mut recordings {
+        r.prints = load_prints(&r.prints_base, &model);
+    }
     let min_seconds = cfg.f64("speakers", "min_seconds");
-    if args.iter().any(|a| a == "--scores") {
-        for r in &mut recordings {
+    let timing = std::cell::Cell::new((0.0f64, 0.0f64)); // (seconds computing, seconds of audio)
+    let embed_with = |audio: &[f32], a: usize, b: usize| {
+        let t = std::time::Instant::now();
+        let p = (b - a >= RATE / 2).then(|| embedder.embed(&audio[a..b]).ok()).flatten();
+        let (c, s) = timing.get();
+        timing.set((c + t.elapsed().as_secs_f64(), s + (b - a) as f64 / RATE as f64));
+        p
+    };
+    let lab = args.iter().any(|a| a == "--lab");
+    if lab || args.iter().any(|a| a == "--scores") {
+        let mut data = Vec::new();
+        for (n, r) in recordings.iter_mut().enumerate() {
             let (audio, prints) = (&r.audio, &mut r.prints);
-            let mut embed = |a: usize, b: usize| prints.entry((a, b)).or_insert_with(|| (b - a >= RATE / 2).then(|| embedder.embed(&audio[a..b]).ok()).flatten()).clone();
-            println!("{}", r.stem);
-            scores(&r.cache, min_seconds, &mut embed);
+            let mut embed = |a: usize, b: usize| prints.entry((a, b)).or_insert_with(|| embed_with(audio, a, b)).clone();
+            for (voice, print) in long_prints(&r.cache, &r.reference, min_seconds, &mut embed) {
+                data.push(crate::voicelab::Labeled { call: n, voice, print });
+            }
+            save_prints(&r.prints_base, &model, &r.prints);
+        }
+        report_speed(&timing.get());
+        let methods = if lab { crate::voicelab::methods() } else { vec![crate::voicelab::Method::Raw, crate::voicelab::Method::CallMean] };
+        println!("{} long sentences in {} calls", data.len(), recordings.len());
+        println!("{:<34} {:>6} {:>7} {:>6}  {:>6} {:>6}  per call EER", "method", "EER", "vs avg", "d'", "same", "other");
+        for m in methods {
+            let o = crate::voicelab::evaluate(&data, recordings.len(), m);
+            let per: Vec<String> = o.per_call.iter().map(|e| format!("{:.0}", e * 100.0)).collect();
+            println!(
+                "{:<34} {:5.1}% {:6.1}% {:6.2}  {:6.3} {:6.3}  {}",
+                m.name(),
+                o.eer * 100.0,
+                o.eer_avg * 100.0,
+                o.d_prime,
+                o.median_same,
+                o.median_other,
+                per.join(" ")
+            );
         }
         return Ok(());
     }
@@ -279,19 +388,20 @@ pub fn run(args: &[String], _first: &str) -> Result<()> {
             let cx = Setup {
                 audio: &r.audio,
                 cache: &r.cache,
+                reference: &r.reference,
                 model: model.clone(),
                 min_seconds,
                 named_file: named_file.clone(),
                 name_at: Some(arg(args, "--name-at").and_then(|t| t.parse().ok()).unwrap_or(120.0)),
             };
             let (audio, prints) = (&r.audio, &mut r.prints);
-            let mut embed = |a: usize, b: usize| prints.entry((a, b)).or_insert_with(|| (b - a >= RATE / 2).then(|| embedder.embed(&audio[a..b]).ok()).flatten()).clone();
+            let mut embed = |a: usize, b: usize| prints.entry((a, b)).or_insert_with(|| embed_with(audio, a, b)).clone();
             let rep = replay(&cx, t, &mut embed)?;
-            let (purity, coverage, voices) = score(&rep.labelled, &r.cache.clusters);
+            let (purity, coverage, voices) = score(&rep.labelled, &r.reference);
             purity_sum += purity;
             coverage_sum += coverage;
             let pc = |x: f64| format!("{:5.1} %", x * 100.0);
-            let after = after_naming(&rep, &r.cache.clusters)
+            let after = after_naming(&rep, &r.reference)
                 .map_or("-".to_string(), |(a, b, c, d)| format!("{}     {}   {} | {}", pc(a), pc(b), pc(c), pc(d)));
             let call: String = r.stem.chars().skip(20).take(10).collect();
             println!("{t:9.2}  {call:<10}  {voices:6}  {:5.1} %  {:6.1} %  | {after}", purity * 100.0, coverage * 100.0);
@@ -299,7 +409,60 @@ pub fn run(args: &[String], _first: &str) -> Result<()> {
         let n = recordings.len().max(1) as f64;
         println!("{t:9.2}  {:<10}          {:5.1} %  {:6.1} %", "MEAN", purity_sum / n * 100.0, coverage_sum / n * 100.0);
     }
+    for r in &recordings {
+        save_prints(&r.prints_base, &model, &r.prints);
+    }
+    report_speed(&timing.get());
     Ok(())
+}
+
+fn report_speed(&(computing, audio): &(f64, f64)) {
+    if audio > 0.0 {
+        println!("voiceprints: {audio:.0} s of audio in {computing:.1} s ({:.1}× faster than real time)", audio / computing.max(1e-9));
+    }
+}
+
+/// The voiceprints of a recording kept from earlier runs with this model.
+fn prints_path(base: &Path, model: &str) -> PathBuf {
+    let stem = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    base.with_file_name(format!("{stem}.{}.prints", model.trim_end_matches(".onnx")))
+}
+
+/// Format: per entry a, b (u64), length (u32), then the floats; little endian. Length 0 = no voiceprint.
+fn load_prints(base: &Path, model: &str) -> HashMap<(usize, usize), Option<Vec<f32>>> {
+    let mut out = HashMap::new();
+    let Ok(bytes) = std::fs::read(prints_path(base, model)) else { return out };
+    let mut i = 0;
+    let take = |i: &mut usize, n: usize| -> Option<&[u8]> {
+        let s = bytes.get(*i..*i + n)?;
+        *i += n;
+        Some(s)
+    };
+    while i < bytes.len() {
+        let Some(a) = take(&mut i, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(b) = take(&mut i, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(n) = take(&mut i, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(f) = take(&mut i, n * 4) else { break };
+        let v: Vec<f32> = f.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        out.insert((a, b), (n > 0).then_some(v));
+    }
+    out
+}
+
+fn save_prints(base: &Path, model: &str, prints: &HashMap<(usize, usize), Option<Vec<f32>>>) {
+    let mut bytes = Vec::new();
+    for ((a, b), v) in prints {
+        bytes.extend((*a as u64).to_le_bytes());
+        bytes.extend((*b as u64).to_le_bytes());
+        let v = v.as_deref().unwrap_or(&[]);
+        bytes.extend((v.len() as u32).to_le_bytes());
+        for x in v {
+            bytes.extend(x.to_le_bytes());
+        }
+    }
+    if let Err(e) = std::fs::write(prints_path(base, model), bytes) {
+        eprintln!("could not keep the voiceprints: {e}");
+    }
 }
 
 /// The speakers.json whose named voices the replay starts with (a copy of it), unless `--fresh`.
@@ -311,10 +474,14 @@ fn config_named_file(args: &[String]) -> Option<PathBuf> {
     f.exists().then_some(f)
 }
 
-/// `--scores`: how alike two long sentences are when the reference says it's the same person, and when not
-/// (cosine percentiles). A threshold separates people only where the two ranges don't overlap.
-fn scores(cache: &Cache, min_seconds: f64, embed: &mut dyn FnMut(usize, usize) -> Option<Vec<f32>>) {
-    let mut prints: Vec<(usize, Vec<f32>)> = Vec::new();
+/// Voiceprints of the long sentences that the reference gives to one voice: (voice, voiceprint).
+fn long_prints(
+    cache: &Cache,
+    reference: &[(f64, f64, usize)],
+    min_seconds: f64,
+    embed: &mut dyn FnMut(usize, usize) -> Option<Vec<f32>>,
+) -> Vec<(usize, Vec<f32>)> {
+    let mut prints = Vec::new();
     for (a, _, times) in &cache.chunks {
         for (s, e) in times {
             if ((e - s) as f64) < min_seconds {
@@ -322,35 +489,24 @@ fn scores(cache: &Cache, min_seconds: f64, embed: &mut dyn FnMut(usize, usize) -
             }
             let (from, to) = (a + (*s as f64 * RATE as f64) as usize, a + (*e as f64 * RATE as f64) as usize);
             let at = *a as f64 / RATE as f64;
-            let Some(k) = crate::finalpass::cluster_at(&cache.clusters, at + *s as f64, at + *e as f64) else { continue };
+            let Some(k) = strict_voice(reference, at + *s as f64, at + *e as f64) else { continue };
             if let Some(p) = embed(from, to) {
                 prints.push((k, p));
             }
         }
     }
-    let pct = |v: &mut Vec<f32>, q: f64| {
-        v.sort_by(|a, b| a.total_cmp(b));
-        v.get(((v.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(f32::NAN)
-    };
-    println!("{} long sentences; cosine percentiles      5%    25%    50%    75%    95%", prints.len());
-    let dim = prints.first().map_or(0, |p| p.1.len());
-    let mean: Vec<f32> = (0..dim).map(|d| prints.iter().map(|p| p.1[d]).sum::<f32>() / prints.len().max(1) as f32).collect();
-    let centred: Vec<(usize, Vec<f32>)> = prints
-        .iter()
-        .map(|(k, p)| (*k, crate::speakers::normalize(p.iter().zip(&mean).map(|(x, m)| x - m).collect())))
-        .collect();
-    for (title, set) in [("as is", &prints), ("call average removed", &centred)] {
-        let (mut same, mut other) = (Vec::new(), Vec::new());
-        for i in 0..set.len() {
-            for j in i + 1..set.len() {
-                let c: f32 = set[i].1.iter().zip(&set[j].1).map(|(x, y)| x * y).sum();
-                if set[i].0 == set[j].0 { same.push(c) } else { other.push(c) }
-            }
-        }
-        println!(" {title}");
-        for (name, v) in [("same person", &mut same), ("different people", &mut other)] {
-            let q: Vec<String> = [0.05, 0.25, 0.5, 0.75, 0.95].iter().map(|q| format!("{:5.2}", pct(v, *q))).collect();
-            println!("  {name:<18} ({:6} pairs)  {}", v.len(), q.join("  "));
+    prints
+}
+
+/// The reference voice covering most (at least 80 %) of a sentence; None when the sentence is mixed or not covered.
+fn strict_voice(reference: &[(f64, f64, usize)], a: f64, b: f64) -> Option<usize> {
+    let mut by: HashMap<usize, f64> = HashMap::new();
+    for c in reference {
+        let o = (c.1.min(b) - c.0.max(a)).max(0.0);
+        if o > 0.0 {
+            *by.entry(c.2).or_default() += o;
         }
     }
+    let (k, d) = by.into_iter().max_by(|x, y| x.1.total_cmp(&y.1))?;
+    (d >= 0.8 * (b - a)).then_some(k)
 }

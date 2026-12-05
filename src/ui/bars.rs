@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// The record button's dot: red, as wide as the stop button's square (12 px).
+const RECORD_RED: Color32 = Color32::from_rgb(0xe0, 0x2f, 0x2f);
+const RECORD_DOT: f32 = 12.0;
+/// Status messages kept for the status bar's tooltip.
+const MAX_MESSAGES: usize = 50;
+
 impl LiveApp {
     pub(super) fn header(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
         ui.horizontal(|ui| {
@@ -40,11 +46,21 @@ impl LiveApp {
                     if ui.button("Open transcripts folder").clicked() {
                         self.core.open_folder();
                     }
+                    let can_open = !self.core.started();
+                    let r = ui.add_enabled(can_open, egui::Button::new("Load transcript…"));
+                    let r = r.on_hover_text("Loads a saved transcript and shows it here as it looked while recording (read-only), with its screenshots and Claude's answers.");
+                    if r.on_disabled_hover_text("Stop recording first (⏹)").clicked() {
+                        let start = self.core.writer.directory().clone();
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Transcript", &["txt"]).set_directory(start).pick_file() {
+                            self.open_previous(ui.ctx(), f);
+                        }
+                        ui.close();
+                    }
                     ui.separator();
                     let recording = self.core.current_recording();
-                    let can = recording.is_some() && !self.core.finalizing();
-                    let r = ui.add_enabled(can, egui::Button::new("Make final transcript"));
-                    if r.on_disabled_hover_text("Needs Settings → Audio → Save audio (and no final transcript running)").clicked() {
+                    let r = ui.add_enabled(recording.is_some(), egui::Button::new("Make final transcript"));
+                    let r = r.on_hover_text("Queued behind other final transcripts; runs in the background and waits while a call is recorded");
+                    if r.on_disabled_hover_text("Needs Settings → Audio → Save audio").clicked() {
                         if let Some(audio) = recording {
                             self.core.make_final(audio);
                         }
@@ -66,11 +82,42 @@ impl LiveApp {
                     let values: BTreeMap<String, Value> = self.core.get_settings().into_iter().collect();
                     self.settings = Some(SettingsDialog::new(values));
                 }
-                if accent_button(ui, self.core.pause_label(), p, state != State::Loading).clicked() {
-                    self.core.toggle_pause();
-                }
+                self.transport(ui, p, state);
             });
         });
+    }
+
+    /// The recorder buttons, like a cassette recorder: ● (Record), ⏸ (Pause) or ▶ (Resume), and ⏹ (Stop, which
+    /// ends the transcript; the next ● starts a new one). Laid out right to left, so ⏹ is added first.
+    fn transport(&mut self, ui: &mut egui::Ui, p: &Palette, state: State) {
+        let loaded = state != State::Loading;
+        let started = self.core.started();
+        let stop = ui.add_enabled(loaded && started, egui::Button::new(theme::icon(theme::ICON_STOP, "⏹")));
+        let stop_size = stop.rect.size();
+        let stop = stop.on_hover_text("Stop: ends this transcript and clears the window. The next ● starts a new transcript (new file and folder).");
+        if stop.on_disabled_hover_text("Stop: nothing is being recorded yet").clicked() {
+            self.new_transcript();
+        }
+        let label = self.core.pause_label();
+        let (text, tip) = match label {
+            "Pause" => (theme::icon(theme::ICON_PAUSE, "⏸").color(p.on_accent), "Pause: stops recording for now; ▶ continues the same transcript"),
+            "Resume" => (theme::icon(theme::ICON_PLAY, "▶").color(p.on_accent), "Resume: continues recording into the same transcript"),
+            // Record, like a cassette recorder: a red dot, drawn below in the size of the stop square.
+            _ => (RichText::new(""), "Record: starts a new transcript (microphone and speakers, or the next call in Only calls mode)"),
+        };
+        let record = label == "Start";
+        let button = if record { egui::Button::new(text).min_size(stop_size) } else { egui::Button::new(text).fill(p.accent) };
+        let r = ui.add_enabled(loaded, button);
+        if record {
+            let color = if loaded { RECORD_RED } else { RECORD_RED.gamma_multiply(0.4) };
+            ui.painter().circle_filled(r.rect.center(), RECORD_DOT / 2.0, color);
+        }
+        if r.on_hover_text(tip).clicked() {
+            if record {
+                self.leave_view();
+            }
+            self.core.toggle_pause();
+        }
     }
 
     /// Shows what speech recognition runs on, so a slow CPU fallback is obvious.
@@ -142,11 +189,14 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                 if ui.button("⭐").on_hover_text("Bookmark this moment (also Ctrl+Enter in the note field, and a hotkey: Settings → Appearance)").clicked() {
                     self.add_note_text(BOOKMARK.to_string());
                 }
+                if ui.button(theme::icon(theme::ICON_TAG, "#")).on_hover_text("Tags: find tagged paragraphs in all transcripts (tag a paragraph with the tag button shown when you point at it)").clicked() {
+                    self.open_tag_browser(None);
+                }
                 if ui.button(theme::icon(theme::ICON_CAMERA, "📷")).on_hover_text("Take a screenshot (screen and auto mode: Settings → Screenshots)").clicked() {
                     crate::screenshots::capture_now(self.core.clone());
                 }
                 ui.add_space(8.0);
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search").desired_width(180.0));
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search (#tag for tags)").desired_width(180.0));
                 if resp.changed() {
                     self.current_match = None;
                 }
@@ -171,8 +221,8 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
                 self.session = tag;
             }
         }
-        let resp = ui.add(egui::TextEdit::singleline(&mut self.session).hint_text("Session name").desired_width(150.0));
-        let resp = resp.on_hover_text("Added to the transcript folder name, e.g. 2026-11-13_09-17-48_HSBC. Press Enter to apply.");
+        let resp = ui.add(egui::TextEdit::singleline(&mut self.session).hint_text("Session name (optional)").desired_width(150.0));
+        let resp = resp.on_hover_text("Optional session name, added to the transcript folder name, e.g. 2026-11-13_09-17-48_HSBC. Press Enter to apply. Leave it empty for just the date and time.");
         if self.focus_session {
             resp.request_focus();
             self.focus_session = false;
@@ -182,11 +232,53 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
         }
         if resp.lost_focus() {
             self.session_editing = false;
-            if self.session.trim() != self.core.writer.tag() {
-                self.core.set_session_name(self.session.trim());
+            let name = self.session.trim().to_string();
+            if name != self.core.writer.tag() {
+                self.core.set_session_name(&name);
             }
             self.session = self.core.writer.tag();
         }
+    }
+
+    /// A status message for the status bar (kept for its tooltip; the newest is shown).
+    pub(super) fn status_message(&mut self, text: String) {
+        let time = chrono::Local::now().format("%H:%M").to_string();
+        log::debug!("Status: {text}");
+        self.messages.push((time, text));
+        if self.messages.len() > MAX_MESSAGES {
+            self.messages.remove(0);
+        }
+    }
+
+    /// One thin line at the bottom: the latest message (earlier ones on hover) and, on the right, what runs in
+    /// the background (final transcripts and their queue).
+    pub(super) fn status_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let small = |t: &str| RichText::new(t).size(12.0).color(p.muted);
+        ui.horizontal(|ui| {
+            ui.set_min_height(18.0);
+            let background = self.core.background_status();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(b) = &background {
+                    let waiting = b.contains("paused");
+                    if !waiting {
+                        ui.add(egui::Spinner::new().size(11.0));
+                    }
+                    ui.add(Label::new(small(b)).truncate()).on_hover_text(b);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    ui.add_space(12.0);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let Some((time, text)) = self.messages.last() else { return };
+                    let r = ui.add(Label::new(small(&format!("{time}  {text}"))).truncate());
+                    if self.messages.len() > 1 {
+                        let history: Vec<String> = self.messages.iter().rev().take(20).map(|(t, m)| format!("{t}  {m}")).collect();
+                        r.on_hover_text(history.join("\n"));
+                    } else {
+                        r.on_hover_text(text.as_str());
+                    }
+                });
+            });
+        });
     }
 
     /// Field for written notes; Enter adds the note to the transcript. Above it, after a correction, the offer
@@ -273,7 +365,8 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             if accent_button(ui, label, p, self.claude_on && !self.summarizing).clicked() {
                 self.summarizing = true;
                 self.commit_removal();
-                self.core.summarize(None, false);
+                // A loaded transcript is summarized itself, not the (empty) live one.
+                self.core.summarize(self.viewing.clone(), false);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Clear").clicked() {

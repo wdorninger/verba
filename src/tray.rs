@@ -45,7 +45,7 @@ pub struct Tray {
     pause: MenuItem,
     calls_only: CheckMenuItem,
     summarize: MenuItem,
-    last: Option<(State, String, &'static str, bool, bool)>,
+    last: Option<(State, String, &'static str, bool, bool, bool)>,
     /// Where tray actions go (the hotkeys send theirs here too).
     tx: Sender<TrayAction>,
 }
@@ -60,8 +60,12 @@ fn state_color(state: State) -> [u8; 3] {
     }
 }
 
-fn icon(state: State) -> Option<Icon> {
-    Icon::from_rgba(crate::theme::mic_icon(32, state_color(state)), 32, 32).ok()
+/// Yellow: a final transcript is being made in the background (and nothing is recorded live).
+const BUSY_COLOR: [u8; 3] = [245, 205, 20];
+
+fn icon(state: State, busy: bool) -> Option<Icon> {
+    let color = if busy { BUSY_COLOR } else { state_color(state) };
+    Icon::from_rgba(crate::theme::mic_icon(32, color), 32, 32).ok()
 }
 
 impl Tray {
@@ -132,7 +136,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Verba: loading model...")
-            .with_icon(icon(State::Loading).expect("tray icon"))
+            .with_icon(icon(State::Loading, false).expect("tray icon"))
             .build()?;
         ICON.with(|i| *i.borrow_mut() = Some(icon));
         Ok((Tray { status, pause, calls_only, summarize, last: None, tx: own_tx }, rx))
@@ -145,19 +149,25 @@ impl Tray {
     /// Mirrors the app state in the icon colour, tooltip and menu (cheap when nothing changed).
     pub fn update(&mut self, core: &Core) {
         let state = core.state();
-        let status = match core.engine() {
+        let mut status = match core.engine() {
             Some(e) => format!("{} · {}", core.status(), e.label),
             None => core.status(),
         };
+        let background = core.background_status();
+        // Recording live stays green (the final transcript waits for it); otherwise yellow while one is made.
+        let busy = core.finalizing() && !matches!(state, State::Recording | State::Error | State::Loading);
+        if let Some(b) = &background {
+            status = format!("{status} · {b}");
+        }
         let paused = core.pause_label();
         let calls_only = core.calls_only.load(std::sync::atomic::Ordering::Relaxed);
         let claude = core.cfg.lock().unwrap().bool("summary", "enabled");
-        let now = (state, status.clone(), paused, calls_only, claude);
+        let now = (state, status.clone(), paused, calls_only, claude, busy);
         if self.last.as_ref() == Some(&now) {
             return;
         }
-        if self.last.as_ref().map(|l| l.0) != Some(state) {
-            ICON.with(|i| i.borrow().as_ref().map(|t| t.set_icon(icon(state))));
+        if self.last.as_ref().map(|l| (l.0, l.5)) != Some((state, busy)) {
+            ICON.with(|i| i.borrow().as_ref().map(|t| t.set_icon(icon(state, busy))));
         }
         let tip: String = format!("Verba: {status}").chars().take(127).collect();
         ICON.with(|i| i.borrow().as_ref().map(|t| t.set_tooltip(Some(tip))));

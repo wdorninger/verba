@@ -62,8 +62,22 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// Builds the program icon (`assets/verba.ico`, drawn by `theme::app_icon_file`) and the version details shown
+/// in Explorer into verba.exe.
+fn embed_icon() {
+    println!("cargo:rerun-if-changed=assets/verba.ico");
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("assets/verba.ico")
+        .set("ProductName", "Verba")
+        .set("FileDescription", "Verba - local call transcription");
+    if let Err(e) = res.compile() {
+        println!("cargo:warning=could not build the program icon into verba.exe: {e}");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    embed_icon();
     let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
     let build = PathBuf::from(local).join("transcribe-build");
     println!("cargo:rerun-if-changed={}", build.display());

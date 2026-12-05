@@ -15,11 +15,14 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 libloading = "0.9.0"
 log = "0.4.35"
 mp3lame-encoder = "0.3.0"
+nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
 regex = "1.13.1"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sherpa-onnx = { version = "2.0.1", default-features = false, features = ["shared"] }
+# The C API directly, for the diarization call with a progress callback the wrapper doesn't offer.
+sherpa-onnx-sys = { version = "=2.0.1", default-features = false, features = ["shared"] }
 similar = "3.2.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm"] }
 tar = "0.4.46"
@@ -42,6 +45,9 @@ strip = true
 # tract and rustfft are far too slow unoptimized; keep them fast in debug builds too.
 [profile.dev.package."*"]
 opt-level = 3
+
+[build-dependencies]
+winresource = "0.1"   # program icon and version details in verba.exe
 
 [patch.crates-io]
 # Bundled bindings fixed for Windows, so no bindgen/libclang is needed (see vendor/whisper-rs-sys/PATCHED.md).

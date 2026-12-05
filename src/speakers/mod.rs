@@ -109,6 +109,14 @@ struct HeardPrint {
     print: Vec<f32>,
 }
 
+impl HeardPrint {
+    /// Mostly (over half) inside `from..to`: a voiceprint of that paragraph, not of the sentence next to it.
+    fn within(&self, from: f64, to: f64) -> bool {
+        let overlap = (self.to.min(to + 0.3) - self.from.max(from - 0.3)).max(0.0);
+        overlap > 0.5 * (self.to - self.from).max(0.01)
+    }
+}
+
 /// Voiceprints kept for "This line" (a few hours of sentences).
 const MAX_PRINTS: usize = 3000;
 
@@ -242,12 +250,12 @@ impl SpeakerRegistry {
     pub fn confirm(&self, speaker_id: &str, from: f64, to: f64) {
         let prints: Vec<Vec<f32>> = {
             let heard = self.prints.lock().unwrap();
-            heard.iter().filter(|p| p.from < to + 0.5 && p.to > from - 0.5).map(|p| p.print.clone()).collect()
+            heard.iter().filter(|p| p.within(from, to)).map(|p| p.print.clone()).collect()
         };
         let mut inner = self.inner.lock().unwrap();
         let Some(i) = inner.index_of(speaker_id) else { return };
         let source = inner.speakers[i].source;
-        let heard_source = self.prints.lock().unwrap().iter().find(|p| p.from < to + 0.5 && p.to > from - 0.5).map(|p| p.source);
+        let heard_source = self.prints.lock().unwrap().iter().find(|p| p.within(from, to)).map(|p| p.source);
         if source.is_some() && heard_source.is_some() && source != heard_source {
             return; // a call voice is never taught with the microphone, or the other way round
         }
@@ -260,6 +268,38 @@ impl SpeakerRegistry {
                 log::error!("Could not save {}: {e:#}", self.path.display());
             }
         }
+    }
+
+    /// A new name given to one paragraph only (heard from `from` to `to`, the clock of `identify`): a new named
+    /// voice made from that paragraph's voiceprints, so the person is recognised by this name from now on
+    /// (and in later calls). Other lines of the voice the paragraph was taken for keep their name. None when no
+    /// voiceprint of that time is known (e.g. a loaded transcript) or the paragraph mixes mic and call.
+    pub fn name_from_line(&self, name: &str, from: f64, to: f64) -> Option<Who> {
+        let name = name.trim();
+        let heard: Vec<(Source, Vec<f32>)> = {
+            let prints = self.prints.lock().unwrap();
+            prints.iter().filter(|p| p.within(from, to)).map(|p| (p.source, p.print.clone())).collect()
+        };
+        let source = heard.first()?.0;
+        if name.is_empty() || heard.iter().any(|h| h.0 != source) {
+            return None;
+        }
+        let dim = heard[0].1.len();
+        let sum: Vec<f32> = (0..dim).map(|d| heard.iter().map(|h| h.1[d]).sum()).collect();
+        let mut inner = self.inner.lock().unwrap();
+        let id = random_id();
+        let mut sp = Speaker::new(id.clone(), name.to_string(), normalize(sum), Some(source));
+        sp.named = true;
+        sp.count = (heard.len() as u32 * 2).max(2); // the user is sure, like a confirmed line
+        for other in inner.speakers.iter().filter(|o| o.source == Some(source)) {
+            log::info!("{name} vs {}: {:.2}", other.name, other.score(&sp.centroid));
+        }
+        inner.speakers.push(sp);
+        if let Err(e) = self.save_locked(&inner) {
+            log::error!("Could not save {}: {e:#}", self.path.display());
+        }
+        log::info!("New named voice {name} from one paragraph ({} voiceprint(s))", heard.len());
+        Some((id, name.to_string()))
     }
 
     /// Who said each part of a chunk from `source` starting at `at` (seconds): voices are recognised per
@@ -407,6 +447,26 @@ impl SpeakerRegistry {
         named
     }
 
+    /// A new call or transcript begins: unnamed voices ("Speaker N") belonged to the one before and are dropped,
+    /// so they are never matched again in a later call (only named voices are kept, and only they are saved).
+    /// Returns how many were dropped.
+    pub fn forget_unnamed(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let gone: Vec<String> = inner.speakers.iter().filter(|s| !s.named).map(|s| s.id.clone()).collect();
+        // Each call counts its unnamed voices from "Speaker 1" again.
+        inner.next_number = 1;
+        if gone.is_empty() {
+            return 0;
+        }
+        inner.speakers.retain(|s| s.named);
+        let ids: std::collections::HashSet<String> = inner.speakers.iter().map(|s| s.id.clone()).collect();
+        // Merge links only matter while one of their ends is alive; a link into a dropped voice is useless.
+        inner.merged.retain(|_, into| ids.contains(into.as_str()));
+        inner.last.retain(|l| ids.contains(&l.id));
+        log::info!("{} unnamed voice(s) of the previous call forgotten", gone.len());
+        gone.len()
+    }
+
     // --- persistence (only named speakers survive a restart) ---
     /// Where named voices of another voice model are kept: `speakers.<model>.json`.
     fn set_aside_path(&self, model: &str) -> PathBuf {
@@ -549,6 +609,33 @@ mod tests {
         assert_eq!(r.current("a"), None);
         assert_eq!(r.current("b"), Some(("b".into(), "Speaker 2".into())));
         assert!(!std::fs::read_to_string(&r.path).unwrap().contains("Hanna"));
+        let _ = std::fs::remove_file(&r.path);
+    }
+
+    #[test]
+    fn a_paragraph_takes_only_its_own_voiceprints() {
+        let p = |from, to| HeardPrint { from, to, source: Source::Them, print: vec![1.0] };
+        // The paragraph 10.0–14.0: its own sentence, not the neighbours that end or start near it.
+        assert!(p(10.1, 13.9).within(10.0, 14.0));
+        assert!(!p(6.0, 10.2).within(10.0, 14.0));
+        assert!(!p(13.8, 18.0).within(10.0, 14.0));
+        // Two short sentences grouped into one voiceprint that is mostly this paragraph.
+        assert!(p(9.5, 13.0).within(10.0, 14.0));
+    }
+
+    #[test]
+    fn unnamed_voices_do_not_outlive_their_call() {
+        let r = registry();
+        r.rename("a", "Hanna");
+        r.inner.lock().unwrap().set_last(Source::Them, "b".into(), 0.0);
+        assert_eq!(r.forget_unnamed(), 1);
+        assert_eq!(r.list().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["Hanna"]);
+        assert_eq!(r.current("b"), None);
+        assert!(r.last_recent(Source::Them, 1.0).is_none(), "the dropped voice doesn't keep the turn");
+        assert_eq!(r.forget_unnamed(), 0);
+        assert_eq!(r.inner.lock().unwrap().next_number, 1, "the next call starts at Speaker 1");
+        let saved = std::fs::read_to_string(&r.path).unwrap();
+        assert!(saved.contains("Hanna") && !saved.contains("Speaker 2"));
         let _ = std::fs::remove_file(&r.path);
     }
 

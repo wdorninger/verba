@@ -65,10 +65,19 @@ fn changed_percent(a: &GrayImage, b: &GrayImage) -> f32 {
 }
 
 /// Saves the image in the current transcript's folder and notes it in the transcript and the window.
+/// The window thumbnail of a saved screenshot: (size, RGBA pixels).
+pub fn saved_thumbnail(path: &std::path::Path) -> Option<([usize; 2], Vec<u8>)> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let h = (img.height() as u64 * PREVIEW_WIDTH as u64 / img.width().max(1) as u64).max(1) as u32;
+    let preview = imageops::thumbnail(&img, PREVIEW_WIDTH.min(img.width()), h.min(img.height()));
+    Some(([preview.width() as usize, preview.height() as usize], preview.into_raw()))
+}
+
 fn save(core: &Core, img: &RgbaImage, tag: &str, reason: &str) -> Result<PathBuf> {
     let folder = core.writer.folder().context("creating the transcript folder")?;
     let now = Local::now();
-    let path = folder.join(format!("screenshot_{}{tag}.png", now.format("%H-%M-%S")));
+    // Named like the transcript folder and its files: date and time first, so they sort by when they were taken.
+    let path = folder.join(format!("{}_screenshot{tag}.png", now.format("%Y-%m-%d_%H-%M-%S")));
     img.save(&path).with_context(|| format!("saving {}", path.display()))?;
     let name = crate::file_name(&path);
     let time = now.format("%H:%M:%S").to_string();

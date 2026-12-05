@@ -9,24 +9,37 @@
 |---|---|
 | Orange | Loading models |
 | Green | Recording |
+| Yellow | Making a final transcript in the background (while not recording) |
 | Blue | Waiting for a call (*Only calls* mode) |
 | Grey | Paused |
 | Red | Error; see the tooltip or `logs\transcribe.log` |
 
 Double-click the icon to open the live window. The tray menu has *Show live window*, *Pause*,
 *Only during calls*, *Take screenshot*, *New transcript*, *Open transcript*, *Open transcripts folder*,
-*Restart audio devices* and *Quit*. The tooltip shows the active speech recognition engine.
+*Restart audio devices* and *Quit*. The tooltip shows the active speech recognition engine and the final
+transcript being made, if any.
 
 ## Live window
 
 Closing the window hides it to the tray, and a notification says that Verba is still running. Quit from the
 tray menu, or set `[ui] close_to_tray = false` to quit when the window is closed.
 
-**Top row**: status, the engine badge, *Start/Pause/Resume*, Settings and a menu with *Always on top*,
+**Top row**: status, the engine badge, the recorder buttons, Settings and a menu with *Always on top*,
+*Load transcript…*,
 *Open transcript*, *Open folder*, *Copy* and *Clear*.
 
-Verba does **not record at start**: the status says *Ready* until you press **Start**, so you can name the
-session first. The tray menu has the same *Start* item.
+Verba does **not record at start**: the status says *Ready* until you press **● Record**, so you can name the
+session first. The recorder buttons work like a cassette recorder: the red **●** records, **⏸** pauses and **▶**
+resumes (the same transcript continues), and **⏹ Stop** ends the transcript and clears the window, so the next ●
+starts a new transcript in a new folder. Speech from before Stop that is still being transcribed goes to the
+finished transcript, not the new one. The tray menu has the same *Start / Pause / Resume* item.
+
+**Status bar** (the thin line at the bottom): the latest message (call started, final transcript ready, …;
+hover it for the earlier ones) and, on the right, the final transcript being made and how many are queued.
+Messages no longer take space in the transcript.
+
+**Listening to a paragraph**: with *Save audio* on, hovering a paragraph shows **▶** next to its time; click it
+(or the time) to hear that part of the recording, **⏹** stops. Clicking another paragraph's ▶ switches to it.
 
 The engine badge is green for **GPU · OpenVINO** and orange for **CPU · whisper.cpp**. If the GPU engine could
 not start, the badge says *fallback*; hover over it to see why.
@@ -34,7 +47,9 @@ not start, the badge says *fallback*; hover over it to see why.
 **Second row**: language, record mode, **session name**, search (Enter jumps to the next match), screenshot,
 and text size (A− / A+ or Ctrl + mouse wheel).
 
-The **session name** is added to the end of the transcript folder name, e.g. `2026-11-13_09-17-48_HSBC`. Press
+The **session name** is optional and added to the end of the transcript folder name, e.g.
+`2026-11-13_09-17-48_HSBC`; without one the folder is just `2026-11-13_09-17-48`. The time is when the transcript
+started: when you press *Start*, a call begins or a new transcript starts. Press
 Enter (or click elsewhere) to apply it. A name entered before anything was written is used for the next
 transcript (also for a call in *Only calls* mode). If the folder already exists, it and its files are renamed,
 also while recording. A new transcript starts without a name.
@@ -44,6 +59,13 @@ also while recording. A new transcript starts without a name.
 Recording stops and the button shows *Start* again, so you can name the new session before it begins.
 
 Light and dark mode follow Windows unless `[ui] theme` is set.
+
+## Loading a transcript
+
+⋯ menu → *Load transcript…* (when not recording) shows a saved transcript in the window as it looked
+during the call: the paragraphs in order with the speakers' names and colours, notes and bookmarks, screenshots
+as thumbnails (click to open) and Claude's answers in the side panel. It is read-only; with a saved recording,
+clicking a line's time plays it. Pressing ● (or a call starting) returns to a new, empty transcript.
 
 ## Saving the audio and transcribing it again
 
@@ -70,12 +92,40 @@ With *Save audio* on, Verba makes a **final transcript** after each recording (n
   sentence by sentence. Named voices keep their names. Other voices take the name most of their live lines had
   ("Speaker 3"), else *Voice A*, *B*, ….
 - Times are the same clock times as in the live transcript.
-- It waits while a live call is talking, so the live transcript isn't slowed down. Progress is shown in the
-  status line, and a note appears when it is ready (⋯ menu → *Open final transcript*).
+- Final transcripts are **queued** and made one after the other in the background, oldest first, so a long
+  one never holds up the next call. While a call is being recorded (or someone spoke in the last two minutes),
+  the final transcript pauses, transcription and voice clustering alike, and continues when the call is over;
+  that call's own final transcript joins the end of the queue. Progress and the queue are shown in the status
+  bar, the tray icon is yellow while one is made, and a message says when it is ready (⋯ menu → *Open final
+  transcript*). The queue is not kept when Verba quits.
 
 Make one on demand from the ⋯ menu (*Make final transcript*, for the current recording) or in Settings →
 *Audio* (*Final transcript* for a chosen MP3). Switch the automatic run off with *Final transcript after each
 recording* (`[final] auto`). On the command line: `verba.exe --final file.mp3`.
+
+## Tags
+
+Point at a paragraph and click its **tag** button (next to the time) to tag it: type a new tag and press Enter,
+or click one of the tags used before (most used first; typing filters them). Clicking a tag that the paragraph
+already has removes it; *Done* or Esc closes the picker. Tags show as chips next to the time. This works in the
+live transcript and in a loaded one.
+
+- **Find**: the **tag** button in the toolbar opens the tag browser: every tag with how many paragraphs have it;
+  choose one to list those paragraphs in all transcripts (newest first), and click one to show it (the
+  transcript is loaded read-only; while recording, its file is opened instead). Clicking a chip does the same
+  for that tag. In the search box, `#tag` jumps between the paragraphs of the window that have that tag.
+- **Files**: `<transcript>.tags` next to the transcript (`HH:MM:SS<TAB>tag` per line, the paragraph's time);
+  the tags used so far are remembered in `tags.json` in the app folder.
+- **Obsidian**: tags are added to their lines in the vault note as Obsidian tags (`#action-item`: spaces become
+  `-`), so Obsidian's tag pane and search find them too, also in the final transcript.
+
+## Obsidian
+
+Settings → *Audio* → **Obsidian folder**: a folder inside your Obsidian vault (e.g. `…\Vault\Meetings`). Each
+transcript is also kept there as a note, `<transcript name>.md`, updated every few seconds while recording (and
+renamed with the session). When the final transcript is made, it replaces the note, and the live copy no
+longer touches it. Tags of paragraphs are added as Obsidian tags. Nothing is written when the setting is empty or the folder doesn't exist
+(`[output] obsidian_folder`).
 
 ## Language
 
@@ -97,16 +147,18 @@ Settings → *Stop recording after silence* (`[capture] auto_stop_minutes`, `0` 
 
 ## Speakers
 
-Voices are told apart automatically and labelled *Speaker 1*, *Speaker 2* and so on.
+Voices are told apart automatically and labelled *Speaker 1*, *Speaker 2* and so on, counted per call. Only
+**named** voices are kept for later calls; the unnamed *Speaker N* voices are forgotten when a call starts, on
+⏹ Stop and on *New transcript*.
 
-- **Rename**: click a name, type the new one and press Enter or click *All lines* (Esc cancels). Every earlier
-  line in the window, in the transcript file and in the answers context changes, and every later line of that
-  voice uses the new name, including in later sessions.
-- **One line only**: click a name, type a name and click *This line*. Only that paragraph gets the name (in the
-  window, the transcript file and the answers context); the voice it was taken for keeps its name. Typing a
-  known name gives the line to that speaker, and that voice learns from the line, so it is recognised better
-  from then on. Lines without voice recognition (*Me*, *Them*)
-  offer only this.
+- **Name this paragraph** (the default): click a name, type a name and press Enter (or click *This paragraph*;
+  Esc cancels). Only that paragraph gets the name (in the window, the transcript file and the answers context);
+  the other lines keep theirs. A new name becomes a named voice made from that paragraph's voiceprint, so the
+  person is recognised by the name from then on, in this call and later ones. A known name gives the paragraph
+  to that speaker, and that voice learns from it. Lines without voice recognition (*Me*, *Them*) offer only this.
+- **All lines**: type the name and click *All lines* to rename the voice everywhere: every earlier line in the
+  window, the transcript file and the answers context changes, and every later line of that voice uses the new
+  name, including in later sessions.
 - **Merge**: give two voices the same name. This is the fix when one person has been split into two speakers.
 - **Forget**: Settings → *Voices* lists the known voices. *Forget* (click twice) deletes one voiceprint and
   name; *Forget all voices* deletes all of them. Lines that were already written keep their names.
@@ -165,7 +217,7 @@ A hotkey another app already uses is reported in the window and skipped.
   screenshot.
 
 Choose the screen (primary, all, or a specific one) in the same tab. Screenshots are saved in the transcript's
-folder as `screenshot_HH-MM-SS.png`, noted in the transcript and shown in the window as a thumbnail; a click
+folder as `YYYY-MM-DD_HH-MM-SS_screenshot.png` (when it was taken), noted in the transcript and shown in the window as a thumbnail; a click
 opens the full image. The Verba window is left out of screenshots: they show what is behind it
 (`[screenshots] hide_window`). This uses Windows' capture exclusion, so screen sharing in Teams or Zoom doesn't
 show the Verba window either.

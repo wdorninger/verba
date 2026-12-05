@@ -61,7 +61,7 @@ transcripts\2026-10-17_14-00-05_Teams_HSBC\       _Teams = call app, _HSBC = ses
     2026-10-17_14-00-05_Teams_HSBC.timeline            clock times of the audio (for the final transcript)
     2026-10-17_14-00-05_Teams_HSBC_final.txt           final transcript (bigger model, voices over the whole call)
     2026-10-17_14-00-05_Teams_HSBC_medium-gpu.txt      a re-transcription, if made
-    screenshot_14-03-40.png
+    2026-10-17_14-03-40_screenshot.png
 ```
 
 Transcript lines are plain text:
@@ -69,7 +69,7 @@ Transcript lines are plain text:
 ```
 [14:03:12] [Hanna] Can you hear me?
 [14:03:15] [Speaker 2] Yes, loud and clear.
-[14:03:40] [Screenshot] screenshot_14-03-40.png
+[14:03:40] [Screenshot] 2026-10-17_14-03-40_screenshot.png
 ```
 
 ## Command-line options

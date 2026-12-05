@@ -37,6 +37,8 @@ cluster_threshold = 0.5   # voice clustering over the whole call: larger = fewer
 [output]
 directory = "transcripts"
 echo_dedupe = true   # drop [Me] lines that are just the speakers echoing into the mic
+obsidian_folder = ""  # a folder in your Obsidian vault: each transcript is also kept there as <name>.md (updated
+                      # while recording, replaced by the final transcript when that is made); "" = off
 mic_leak_ratio = 0.3 # skip mic chunks while the call is talking when quieter than this share of your usual
                      # speaking level (headset leakage and noise Whisper turns into invented text); 0 = off
 
@@ -61,6 +63,12 @@ preview_tail_seconds = 0     # live preview: transcribe only the last N seconds 
 enabled = false          # always off at startup; switch Claude on in the window for the session (summaries + answers via the Claude Code CLI)
 model = "sonnet"         # model passed to `claude --model`
 auto_after_call = false  # summarize automatically when a call ends (calls-only mode)
+
+[claude]
+settings = ""            # Claude Code settings file for Verba's calls (e.g. a .claude\settings.local.json): permissions,
+                         # env, hooks; relative to Verba's folder; "" = none
+mcp_config = ""          # MCP servers (connections) Claude may use for answers and summaries, as in a .mcp.json
+                         # ({"mcpServers": {...}}); their tools are allowed; "" = none
 
 [answers]
 enabled = false          # Claude answers questions live (right side of the window); needs summary.enabled too

@@ -7,11 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, NaiveDateTime, TimeDelta};
-use sherpa_onnx::{
-    FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
-    OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
-    SpeakerEmbeddingExtractorConfig,
-};
+use std::ffi::{CString, c_void};
+
+use sherpa_onnx_sys as sys;
 
 use crate::retranscribe::{Job, Segment, SpeechParams, decode, timestamp};
 use crate::writer::{Edit, read_edits};
@@ -241,38 +239,83 @@ pub fn join_lines(labelled: &[(f64, f64, String, String)]) -> Vec<(f64, String, 
     lines.into_iter().map(|(a, _, l, t)| (a, l, t)).collect()
 }
 
-pub(crate) fn diarize(audio: &[f32], voice_model: &str, threshold: f32) -> Result<Vec<(f64, f64, usize)>> {
+// In sherpa-onnx-c-api.dll, but not in the Rust wrappers: diarization reporting its progress (voiceprints of
+// `done` of `total` chunks). The return value of the callback is ignored by sherpa-onnx.
+type DiarizationProgress = unsafe extern "C" fn(done: i32, total: i32, arg: *mut c_void) -> i32;
+unsafe extern "C" {
+    fn SherpaOnnxOfflineSpeakerDiarizationProcessWithCallback(
+        sd: *const sys::offline_speaker_diarization::OfflineSpeakerDiarization,
+        samples: *const f32,
+        n: i32,
+        callback: Option<DiarizationProgress>,
+        arg: *mut c_void,
+    ) -> *const sys::offline_speaker_diarization::OfflineSpeakerDiarizationResult;
+}
+
+unsafe extern "C" fn report_progress(done: i32, total: i32, arg: *mut c_void) -> i32 {
+    // SAFETY: `arg` is the `&mut dyn FnMut(f32)` passed by `diarize`, alive for the whole (synchronous) call.
+    let progress = unsafe { &mut *(arg as *mut &mut dyn FnMut(f32)) };
+    progress(done as f32 / total.max(1) as f32);
+    0
+}
+
+/// Speaker diarization of a whole recording: (start s, end s, cluster) per stretch of speech, by start time.
+/// `progress` gets the share done (0..1); the voiceprints of all stretches take most of the time, minutes for
+/// an hour-long call.
+pub(crate) fn diarize(audio: &[f32], voice_model: &str, threshold: f32, progress: &mut dyn FnMut(f32)) -> Result<Vec<(f64, f64, usize)>> {
+    use sys::offline_speaker_diarization as d;
     let segmentation = crate::models::ensure_from_archive(SEGMENTATION_FILE, SEGMENTATION_ARCHIVE, SEGMENTATION_URL, SEGMENTATION_MEMBER)?;
     let embedding = crate::speakers::model_path(voice_model)?;
     let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as i32).unwrap_or(2);
-    let config = OfflineSpeakerDiarizationConfig {
-        segmentation: OfflineSpeakerSegmentationModelConfig {
-            pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
-                model: Some(segmentation.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
+    let c = |s: &str| CString::new(s).context("path with a NUL character");
+    let (segmentation, embedding, cpu) = (c(&segmentation.to_string_lossy())?, c(&embedding.to_string_lossy())?, c("cpu")?);
+    // The sherpa-onnx defaults otherwise (as its Rust wrapper sets them).
+    let config = d::OfflineSpeakerDiarizationConfig {
+        segmentation: d::OfflineSpeakerSegmentationModelConfig {
+            pyannote: d::OfflineSpeakerSegmentationPyannoteModelConfig { model: segmentation.as_ptr(), window_shift_ratio: 0.1 },
             num_threads: threads,
-            ..Default::default()
+            debug: 0,
+            provider: cpu.as_ptr(),
         },
-        embedding: SpeakerEmbeddingExtractorConfig {
-            model: Some(embedding.to_string_lossy().into_owned()),
-            num_threads: threads,
-            ..Default::default()
-        },
-        clustering: FastClusteringConfig { num_clusters: -1, threshold, ..Default::default() },
-        ..Default::default()
+        embedding: sys::speaker_embedding::SpeakerEmbeddingExtractorConfig { model: embedding.as_ptr(), num_threads: threads, debug: 0, provider: cpu.as_ptr() },
+        clustering: d::FastClusteringConfig { num_clusters: -1, threshold, compute_confidence: 0 },
+        min_duration_on: 0.3,
+        min_duration_off: 0.5,
     };
-    let d = OfflineSpeakerDiarization::create(&config).context("could not start speaker diarization")?;
-    let result = d.process(audio).context("speaker diarization failed")?;
-    Ok(result
-        .sort_by_start_time()
-        .into_iter()
-        .map(|s| (s.start as f64, s.end as f64, s.speaker.max(0) as usize))
-        .collect())
+    // SAFETY: the C strings outlive the calls; every object created here is destroyed here.
+    unsafe {
+        let sd = d::SherpaOnnxCreateOfflineSpeakerDiarization(&config);
+        anyhow::ensure!(!sd.is_null(), "could not start speaker diarization");
+        let mut progress = progress;
+        let arg = &mut progress as *mut &mut dyn FnMut(f32) as *mut c_void;
+        let result = SherpaOnnxOfflineSpeakerDiarizationProcessWithCallback(sd, audio.as_ptr(), audio.len() as i32, Some(report_progress), arg);
+        d::SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
+        anyhow::ensure!(!result.is_null(), "speaker diarization failed");
+        let n = d::SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result).max(0) as usize;
+        let segments = d::SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result);
+        let out = if segments.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(segments, n).iter().map(|s| (s.start as f64, s.end as f64, s.speaker.max(0) as usize)).collect()
+        };
+        if !segments.is_null() {
+            d::SherpaOnnxOfflineSpeakerDiarizationDestroySegment(segments);
+        }
+        d::SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result);
+        Ok(out)
+    }
 }
 
-/// Makes `<transcript>_final.txt`; returns its path and how many call voices were found.
-pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progress: &mut dyn FnMut(&str, f32)) -> Result<(PathBuf, usize)> {
+/// Makes `<transcript>_final.txt`; returns its path and how many call voices were found. `wait` is called
+/// often from every thread doing the work and blocks while the work has to pause (a live call has priority).
+pub fn run(
+    job: &FinalJob,
+    speech: SpeechParams,
+    threads: i32,
+    beam: i32,
+    progress: &mut dyn FnMut(&str, f32),
+    wait: &(dyn Fn() + Sync),
+) -> Result<(PathBuf, usize)> {
     progress("reading the recording", 0.0);
     let mut channels = decode(&job.audio)?;
     let duration = channels[0].len() as f64 / RATE as f64;
@@ -299,7 +342,10 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         int8: job.int8,
         use_previous: true,
     };
-    let mut text_progress = |t: &str, f: f32| progress(t, f * 0.85);
+    let mut text_progress = |t: &str, f: f32| {
+        wait();
+        progress(t, f * 0.85)
+    };
     // Diarization only needs the audio: with Whisper on the GPU it can run on the CPU at the same time.
     let parallel = job.parallel && job.backend != "cpu";
     let started = std::time::Instant::now();
@@ -309,7 +355,7 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         std::thread::scope(|scope| {
             let handles: Vec<_> = them
                 .iter()
-                .map(|&c| (c, scope.spawn(move || diarize(&channels[c], &job.voice_model, job.cluster_threshold))))
+                .map(|&c| (c, scope.spawn(move || diarize(&channels[c], &job.voice_model, job.cluster_threshold, &mut |_| wait()))))
                 .collect();
             let t = crate::retranscribe::transcribe_channels(channels, &labels, &text_job, speech, threads, beam, &mut text_progress);
             log::info!("Final transcript: text ready after {:.0} s", started.elapsed().as_secs_f64());
@@ -337,7 +383,10 @@ pub fn run(job: &FinalJob, speech: SpeechParams, threads: i32, beam: i32, progre
         if *source == Source::Them {
             let clusters = match diarized.iter().position(|(x, _)| *x == c) {
                 Some(i) => diarized.swap_remove(i).1?,
-                None => diarize(&channels[c], &job.voice_model, job.cluster_threshold)?,
+                None => diarize(&channels[c], &job.voice_model, job.cluster_threshold, &mut |f| {
+                    wait();
+                    progress("telling voices apart", 0.86 + f * 0.11)
+                })?,
             };
             let count = clusters.iter().map(|c| c.2 + 1).max().unwrap_or(0);
             for k in 0..count {

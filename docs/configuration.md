@@ -84,6 +84,7 @@ Controls how audio is cut into chunks for recognition.
 | Key | Default | Description |
 |---|---|---|
 | `directory` | `"transcripts"` | Where transcript folders are created |
+| `obsidian_folder` | `""` | A folder in your Obsidian vault: each transcript is also kept there as `<name>.md`, replaced by the final transcript when that is made. `""` = off |
 | `echo_dedupe` | `true` | Drop microphone lines that are only the speaker output echoing into the microphone |
 | `mic_leak_ratio` | `0.3` | While the call is talking, skip microphone audio quieter than this share of your usual speaking level (headset leakage and noise, which Whisper turns into invented sentences). `0` = off |
 
@@ -109,9 +110,10 @@ Performance options to try (Settings → *Performance*). All off is the normal b
 | `background_voices` | `false` | Live: recognise voices on their own thread, so Whisper can start on the next piece of speech meanwhile |
 | `preview_tail_seconds` | `0` | Live preview: transcribe only the last N seconds of unfinished speech (`0` = all of it) |
 
-### `[summary]` and `[answers]`
+### `[summary]`, `[answers]` and `[claude]`
 
-See [Summaries and answers](summaries.md#settings).
+See [Summaries and answers](summaries.md#settings). `[claude] settings` and `mcp_config` point Verba's Claude
+calls at a Claude Code settings file and MCP servers (connections).
 
 ### `[screenshots]`
 

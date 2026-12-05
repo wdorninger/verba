@@ -33,15 +33,20 @@ struct WriterState {
     tag: String,
     /// Start time ("2026-11-13_09-17-48") once the folder exists; until then the name isn't fixed yet.
     stamp: Option<String>,
+    /// When this transcript started (Start pressed, call began, New transcript): the folder's time.
+    opened: chrono::DateTime<Local>,
     /// Bumped by every new transcript, so the recorder notices it must start a new audio file.
     generation: u64,
     /// The MP3 being written (it may still belong to the previous transcript until the recorder finishes it).
     audio: Option<(PathBuf, std::fs::File)>,
+    /// The previous transcript's file and when it ended: speech from before then that is still being
+    /// transcribed (the backlog of a call) belongs there, not to the new transcript.
+    previous: Option<(PathBuf, chrono::DateTime<Local>)>,
 }
 
 impl WriterState {
     fn name(&self) -> String {
-        let stamp = self.stamp.clone().unwrap_or_else(|| Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+        let stamp = self.stamp.clone().unwrap_or_else(|| self.opened.format("%Y-%m-%d_%H-%M-%S").to_string());
         folder_name(&stamp, &self.suffix, &self.tag)
     }
 }
@@ -54,7 +59,7 @@ pub struct TranscriptWriter {
 impl TranscriptWriter {
     pub fn new(directory: PathBuf) -> TranscriptWriter {
         let _ = std::fs::create_dir_all(&directory);
-        let state = WriterState { suffix: String::new(), tag: String::new(), stamp: None, generation: 0, audio: None };
+        let state = WriterState { suffix: String::new(), tag: String::new(), stamp: None, opened: Local::now(), generation: 0, audio: None, previous: None };
         TranscriptWriter { directory, inner: Mutex::new(state) }
     }
 
@@ -76,14 +81,22 @@ impl TranscriptWriter {
         self.inner.lock().unwrap().tag.clone()
     }
 
+    /// Recording (re)starts: a transcript without a line yet takes this as its start time.
+    pub fn mark_start(&self) {
+        let mut s = self.inner.lock().unwrap();
+        if s.stamp.is_none() {
+            s.opened = Local::now();
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.inner.lock().unwrap().generation
     }
 
-    /// Fixes the folder name (start time = now) and creates the folder.
+    /// Fixes the folder name (with the transcript's start time) and creates the folder.
     fn create(&self, s: &mut WriterState) -> std::io::Result<PathBuf> {
         if s.stamp.is_none() {
-            s.stamp = Some(Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+            s.stamp = Some(s.opened.format("%Y-%m-%d_%H-%M-%S").to_string());
         }
         let path = self.path_of(s);
         if let Some(folder) = path.parent() {
@@ -105,12 +118,30 @@ impl TranscriptWriter {
     pub fn new_file(&self, suffix: &str) {
         let mut s = self.inner.lock().unwrap();
         if s.stamp.is_some() {
+            // Lines spoken before now that are still being transcribed go to this file (see `previous_for`).
+            s.previous = Some((self.path_of(&s), Local::now()));
             s.tag.clear();
         }
         s.suffix = suffix.to_string();
         s.stamp = None;
+        s.opened = Local::now();
         s.generation += 1;
         log::info!("New transcript (folder created with the first line): {}", s.name());
+    }
+
+    /// The previous transcript's file, if speech that started at `start` belongs to it (it was spoken before
+    /// that transcript ended).
+    pub fn previous_for(&self, start: chrono::DateTime<Local>) -> Option<PathBuf> {
+        let s = self.inner.lock().unwrap();
+        s.previous.as_ref().filter(|(_, ended)| start < *ended).map(|(path, _)| path.clone())
+    }
+
+    /// Adds a late line to a finished transcript's file.
+    pub fn append_to(&self, path: &std::path::Path, line: &str) {
+        let result = std::fs::OpenOptions::new().append(true).open(path).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+        if let Err(e) = result {
+            log::error!("Could not write {}: {e}", path.display());
+        }
     }
 
     pub fn append(&self, line: &str) {
@@ -404,6 +435,47 @@ fn rewrite(path: &std::path::Path, change: impl FnOnce(&str) -> String) -> std::
     Ok(())
 }
 
+/// One paragraph of a saved transcript: `[HH:MM:SS] [Label] text`. Screenshots are `[..] [Screenshot] <file>`,
+/// notes `[..] [Note] text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedLine {
+    pub time: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// The paragraphs of a saved transcript in their order (header and other lines are skipped).
+pub fn read_transcript(path: &std::path::Path) -> std::io::Result<Vec<SavedLine>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(text
+        .lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix('[')?;
+            let (time, rest) = rest.split_once("] [")?;
+            let (label, text) = rest.split_once("] ")?;
+            chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?;
+            Some(SavedLine { time: time.to_string(), label: label.to_string(), text: text.trim().to_string() })
+        })
+        .collect())
+}
+
+/// Claude's answers saved next to a transcript (`<transcript>_answers.md`): (time, label, question, answer).
+pub fn read_answers(transcript: &std::path::Path) -> Vec<(String, String, String, String)> {
+    let Ok(text) = std::fs::read_to_string(answers_path(transcript)) else { return Vec::new() };
+    text.split("\n## ")
+        .filter_map(|section| {
+            let section = section.strip_prefix("## ").unwrap_or(section);
+            let (head, body) = section.split_once('\n')?;
+            let rest = head.strip_prefix('[')?;
+            let (time, rest) = rest.split_once("] [")?;
+            let (label, question) = rest.split_once("] ")?;
+            // The body starts with "*model, n s*"; the answer follows.
+            let answer = body.trim().split_once("\n\n").map_or("", |(_, a)| a).trim();
+            Some((time.to_string(), label.to_string(), question.trim().to_string(), answer.to_string()))
+        })
+        .collect()
+}
+
 fn answers_path(transcript: &std::path::Path) -> PathBuf {
     let stem = transcript.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     transcript.with_file_name(format!("{stem}_answers.md"))
@@ -412,6 +484,58 @@ fn answers_path(transcript: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_transcript_and_its_answers_are_read_back() {
+        let dir = std::env::temp_dir().join(format!("verba-read-back-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        w.append("[10:00:00] [Hanna] Hello there");
+        w.append("[10:00:05] [Screenshot] 2026-12-03_10-00-05_screenshot.png");
+        w.append("[10:00:09] [Note] ⭐ Bookmark");
+        w.append_answer("10:00:00", "Hanna", "What is X?", "haiku", 1.5, "X is a letter.\n\nSecond paragraph.");
+        w.append_answer("10:00:20", "Them", "Why?", "haiku", 2.0, "Because.");
+        let lines = read_transcript(&w.path()).unwrap();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], SavedLine { time: "10:00:00".into(), label: "Hanna".into(), text: "Hello there".into() });
+        assert_eq!(lines[1].label, "Screenshot");
+        assert_eq!(lines[2].text, "⭐ Bookmark");
+        let answers = read_answers(&w.path());
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0], ("10:00:00".into(), "Hanna".into(), "What is X?".into(), "X is a letter.\n\nSecond paragraph.".into()));
+        assert_eq!(answers[1].3, "Because.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_lines_of_the_previous_transcript_go_back_to_it() {
+        let dir = std::env::temp_dir().join(format!("verba-late-lines-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        let spoken = Local::now();
+        w.append("[10:00:00] [Hanna] First call");
+        let old = w.path();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        w.new_file("");
+        assert_eq!(w.previous_for(spoken).as_deref(), Some(old.as_path()), "spoken before the new transcript");
+        assert_eq!(w.previous_for(Local::now() + chrono::TimeDelta::seconds(1)), None, "spoken afterwards");
+        w.append_to(&old, "[10:00:01] [Hanna] Late");
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("[10:00:01] [Hanna] Late\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_folder_is_named_after_the_start_and_the_session_name_is_optional() {
+        let dir = std::env::temp_dir().join(format!("verba-start-time-{}", std::process::id()));
+        let w = TranscriptWriter::new(dir.clone());
+        let stamp = || Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let before = stamp();
+        w.mark_start();
+        let after = stamp();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        w.append("[10:00:00] [Hanna] Hello"); // a second later
+        let folder = w.path().parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(folder == before || folder == after, "{folder}: the start time, and no name appended without one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn answers_go_to_their_own_file_and_follow_renames() {

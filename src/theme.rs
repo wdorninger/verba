@@ -87,6 +87,10 @@ static HAS_ICONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 pub const ICON_SETTINGS: char = '\u{E713}';
 pub const ICON_CAMERA: char = '\u{E722}';
+pub const ICON_PLAY: char = '\u{E768}';
+pub const ICON_PAUSE: char = '\u{E769}';
+pub const ICON_STOP: char = '\u{E71A}';
+pub const ICON_TAG: char = '\u{E8EC}';
 
 /// An icon from the Windows icon font (the glyphs Settings and Explorer use), or `fallback` if it is missing.
 pub fn icon(glyph: char, fallback: &str) -> egui::RichText {
@@ -199,6 +203,44 @@ pub fn initials(name: &str) -> String {
 }
 
 /// Round badge with a white microphone, as RGBA pixels.
+/// The app's blue, used for the window, notification and program icon (the tray shows the state instead).
+pub const APP_BLUE: [u8; 3] = [0x2f, 0x6f, 0xd6];
+
+/// The program icon (`assets/verba.ico`, built into verba.exe by build.rs): the mic icon in the sizes Windows
+/// uses (16–256 px), each stored as PNG, which .ico files allow.
+#[cfg(test)]
+pub fn app_icon_file() -> Vec<u8> {
+    use image::ImageEncoder;
+    const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+    let images: Vec<Vec<u8>> = SIZES
+        .iter()
+        .map(|&s| {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&mic_icon(s, APP_BLUE), s, s, image::ExtendedColorType::Rgba8)
+                .expect("PNG in memory");
+            png
+        })
+        .collect();
+    // ICONDIR, then one ICONDIRENTRY per image, then the images.
+    let mut out = vec![0, 0, 1, 0];
+    out.extend((SIZES.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * SIZES.len() as u32;
+    for (s, png) in SIZES.iter().zip(&images) {
+        let dim = if *s >= 256 { 0 } else { *s as u8 }; // 0 means 256
+        out.extend([dim, dim, 0, 0]);
+        out.extend(1u16.to_le_bytes()); // colour planes
+        out.extend(32u16.to_le_bytes()); // bits per pixel
+        out.extend((png.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for png in images {
+        out.extend(png);
+    }
+    out
+}
+
 pub fn mic_icon(size: u32, color: [u8; 3]) -> Vec<u8> {
     let mut pm = Pixmap::new(size, size).expect("icon size");
     let u = size as f32 / 64.0;
@@ -240,6 +282,20 @@ pub fn mic_icon(size: u32, color: [u8; 3]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// `assets/verba.ico` is drawn by `app_icon_file`; after changing the icon, write it again with
+    /// `cargo test --release write_app_icon -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_app_icon() {
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/verba.ico"), super::app_icon_file()).unwrap();
+    }
+
+    #[test]
+    fn the_program_icon_file_matches_the_drawing() {
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/verba.ico")).expect("assets/verba.ico");
+        assert!(file == super::app_icon_file(), "assets/verba.ico is out of date: run the ignored test write_app_icon");
+    }
+
     #[test]
     fn initials() {
         assert_eq!(super::initials("Speaker 3"), "S3");

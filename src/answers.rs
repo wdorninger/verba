@@ -209,9 +209,9 @@ impl Answerer {
     }
 
     fn answer(core: &Core, q: Question) {
-        let (web, model) = {
+        let (web, model, setup) = {
             let c = core.cfg.lock().unwrap();
-            (c.bool("answers", "web_search"), c.str("answers", "model"))
+            (c.bool("answers", "web_search"), c.str("answers", "model"), crate::claude::ClaudeSetup::from_config(&c))
         };
         let context = if q.context.is_empty() { "(none)".to_string() } else { q.context.join("\n") };
         let mut prompt = format!(
@@ -223,7 +223,7 @@ impl Answerer {
         }
         let started = Instant::now();
         let tools: &[&str] = if web { &["WebSearch"] } else { &[] };
-        match run_claude(&prompt, SYSTEM_PROMPT, &model, if web { WEB_TIMEOUT } else { TIMEOUT }, core.writer.directory(), tools)
+        match run_claude(&prompt, SYSTEM_PROMPT, &model, if web { WEB_TIMEOUT } else { TIMEOUT }, core.writer.directory(), tools, &setup)
         {
             Err(e) => {
                 log::warn!("Answer failed: {e:#}");

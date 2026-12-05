@@ -38,8 +38,12 @@ off until you switch them on.
 - **Records both sides** of any call, or any audio playing on the PC, at the same time.
 - **Fast local Whisper**: OpenVINO GenAI on the Intel GPU (about 1.3 s per 10 s of speech), whisper.cpp on the
   CPU as fallback. A badge shows which engine is active.
-- **Speaker recognition**: voices are told apart and labelled. Rename a speaker once and every line of that voice
-  follows, including in later calls.
+- **Speaker recognition**: voices are told apart and labelled. Name a speaker once and the voice keeps that
+  name, also in later calls; unnamed voices ("Speaker 2") are forgotten after the call.
+- **Tags** on paragraphs, remembered for reuse and searchable across all transcripts.
+- **Final transcript** after each call (bigger model, voices decided over the whole call), queued in the
+  background; a call being recorded goes first.
+- **Obsidian**: optionally keeps each transcript as a note in your vault, tags included.
 - **One transcript per call** in *Only calls* mode, started and stopped by your call app's use of the
   microphone.
 - **Edit the transcript live**: correct a paragraph's text (new names and terms are offered for the
@@ -68,12 +72,21 @@ off until you switch them on.
   <tr>
     <td width="50%" valign="top">
       <img src="docs/rename.png" alt="A speaker name being edited inline">
-      <p><b>Renaming a speaker.</b> Earlier and later lines of that voice take the new name.</p>
+      <p><b>Renaming a speaker.</b> <i>This paragraph</i> names only that paragraph, and the voice is recognised by
+      that name from then on; <i>All lines</i> renames the voice everywhere.</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/settings.png" alt="Settings dialog">
-      <p><b>Settings.</b> Stored in a commented <code>config.toml</code>.</p>
+      <p><b>Settings.</b> Stored in a commented <code>config.toml</code>; the Obsidian folder keeps a copy of each
+      transcript in your vault.</p>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/tags.png" alt="Tagged paragraphs and the tag browser">
+      <p><b>Tags.</b> Tag paragraphs, then find them again in all transcripts.</p>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 

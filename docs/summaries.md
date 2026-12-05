@@ -31,7 +31,8 @@ while the **Claude** switch in the window is off. The switch is off at every sta
    Verba looks for `claude.exe` or `claude.cmd` on `PATH` and in `%USERPROFILE%\.local\bin\claude.exe`.
 3. **Sign in**: run `claude` once in a terminal and log in. Verba uses this login and stores no keys itself.
 4. **Keep it current**: Verba passes `-p`, `--model`, `--system-prompt`, `--tools`, `--allowedTools`,
-   `--no-session-persistence` and `--strict-mcp-config`. It has been tested with Claude Code 2.1.322. Update
+   `--no-session-persistence` and `--strict-mcp-config`, and `--settings` / `--mcp-config` when configured
+   (see below). It has been tested with Claude Code 2.1.334. Update
    older installations with `claude update`.
 5. **Network**: the CLI needs access to Anthropic. Behind a proxy, set `HTTPS_PROXY` as usual.
 
@@ -43,7 +44,8 @@ echo Say hello | claude -p --model haiku
 
 ## How the CLI is used
 
-- Each request is a new, non-interactive session with no saved history, no MCP servers and no tools.
+- Each request is a new, non-interactive session with no saved history, no MCP servers and no tools, unless
+  you configure them (*Settings file* and *MCP servers* below).
 - With `[answers] web_search = true`, only the `WebSearch` tool is allowed. It must be available for your
   account; organisations can disable it.
 - Time limits: 300 s per summary, 90 s per answer, 150 s per answer with web search.
@@ -78,6 +80,28 @@ Nothing is sent while the Claude switch is off. Audio and screenshots are never 
 | `web_search` | `false` | Allow web search (slower) |
 | `sources` | `"all"` | Whose questions to answer: `"all"`, `"them"` (call side) or `"me"` (microphone) |
 | `context_lines` | `15` | Recent transcript lines sent with a question |
+
+### `[claude]`: settings file and connections
+
+Settings → *Claude* → *Claude Code configuration*. Both apply to every summary and answer from the next one on.
+
+| Key | Default | Description |
+|---|---|---|
+| `settings` | `""` | A Claude Code settings file passed with `--settings`, e.g. a project's `.claude\settings.local.json`: permissions, environment variables (model provider, proxy), hooks. Relative paths are relative to Verba's folder. |
+| `mcp_config` | `""` | MCP servers (connections such as Jira, Confluence or a database) in the `.mcp.json` format, passed with `--mcp-config`. Only these servers are used, and all their tools are allowed (`mcp__<server>`), so Claude can read, and where a server offers it change, data there. |
+
+Example `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "jira": { "type": "http", "url": "https://mcp.example.com/jira" }
+  }
+}
+```
+
+With connections, answers can use your systems' data, take longer, and what Claude reads there goes to Anthropic
+along with the request. A missing or invalid file is reported in the summary window or answers panel.
 | `min_words` | `4` | Shorter questions are ignored |
 
 Models are chosen from drop-downs in Settings. A full model name set in `config.toml` is shown there and kept.

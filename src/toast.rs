@@ -142,7 +142,7 @@ fn icon() -> HICON {
         let mut i = i.borrow_mut();
         if i.is_null() {
             const N: i32 = 64;
-            let rgba = crate::theme::mic_icon(N as u32, [0x2f, 0x6f, 0xd6]);
+            let rgba = crate::theme::mic_icon(N as u32, crate::theme::APP_BLUE);
             let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             let mask = vec![0u8; (N * N / 8) as usize]; // the alpha channel decides transparency
             // SAFETY: 64×64, 1 plane, 32 bpp colour data and a 1 bpp mask of the right sizes.

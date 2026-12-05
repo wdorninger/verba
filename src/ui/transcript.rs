@@ -68,11 +68,98 @@ pub(super) enum EntryAction {
     Undo,
     /// Play the recording at this time of day for this many seconds.
     Play(String, f32),
+    /// Open the tag picker on a paragraph; add or remove a tag (paragraph time, tag); add the typed tag; close.
+    TagOpen(usize),
+    TagToggle(String, String),
+    TagAdd,
+    TagClose,
+    /// Show where a tag is used, in all transcripts.
+    TagSearch(String),
     Ask(String, String, String),
 }
 
+/// Speaker id for a label read back from a saved transcript: the fixed ones keep their colours.
+fn saved_speaker_id(label: &str) -> String {
+    match label {
+        "Me" => "me".into(),
+        "Them" => "them".into(),
+        l if l == crate::app::NOTE_LABEL => NOTE_ID.into(),
+        l => format!("saved:{l}"),
+    }
+}
+
 impl LiveApp {
+    /// Load transcript (⋯ menu): shows a saved transcript read-only, the way it looked while recording: its paragraphs in order with the
+    /// speakers' names and colours, notes and bookmarks, screenshots as thumbnails and Claude's answers.
+    pub(super) fn open_previous(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let lines = match crate::writer::read_transcript(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                self.status_message(format!("Could not open {}: {e}", crate::file_name(&path)));
+                return;
+            }
+        };
+        self.clear();
+        self.cards.clear();
+        self.speakers.retain(|id, _| FIXED_IDS.contains(&id.as_str()));
+        let name = crate::file_name(&path);
+        self.status_message(format!("{name} – read-only. Press ● to record a new transcript."));
+        let folder = path.parent().map(PathBuf::from).unwrap_or_default();
+        let times: Vec<Option<chrono::NaiveTime>> =
+            lines.iter().map(|l| chrono::NaiveTime::parse_from_str(&l.time, "%H:%M:%S").ok()).collect();
+        for (i, l) in lines.iter().enumerate() {
+            let Some(start) = times[i] else { continue };
+            if l.label == "Screenshot" {
+                let shot = folder.join(&l.text);
+                let thumb = crate::screenshots::saved_thumbnail(&shot).map(|(size, rgba)| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    ctx.load_texture(format!("shot {}", shot.display()), image, egui::TextureOptions::LINEAR)
+                });
+                self.entries.push(Entry::Shot { time: l.time.clone(), path: shot, thumb });
+                continue;
+            }
+            // How long it was spoken isn't saved: until the next paragraph, at most 30 s (for playing it back).
+            let next = times[i + 1..].iter().flatten().next();
+            let seconds = next.map_or(10.0, |n| (*n - start).num_milliseconds() as f32 / 1000.0).clamp(1.0, 30.0);
+            let id = saved_speaker_id(&l.label);
+            self.ensure_speaker(&id, &l.label);
+            let seconds = if id == NOTE_ID { 0.0 } else { seconds };
+            self.entries.push(Entry::Line { time: l.time.clone(), start, seconds, speaker_id: id, text: l.text.clone() });
+        }
+        for (qid, (time, label, question, answer)) in crate::writer::read_answers(&path).into_iter().enumerate() {
+            self.cards.push(Card { qid: u64::MAX - qid as u64, time, label, question, state: AnswerState::Done(answer) });
+        }
+        self.answers_visible = !self.cards.is_empty();
+        self.has_audio = path.with_extension("mp3").exists();
+        self.viewing = Some(path);
+        self.reload_tags();
+        self.scroll_to = Some(0);
+    }
+
+    /// Back from a loaded transcript to the live one (empty until something is recorded).
+    pub(super) fn leave_view(&mut self) {
+        if self.viewing.take().is_some() {
+            self.clear();
+            self.cards.clear();
+            self.speakers.retain(|id, _| FIXED_IDS.contains(&id.as_str()));
+            self.reload_tags();
+        }
+    }
+
     pub(super) fn find_next(&mut self) {
+        // "#tag": the paragraphs with that tag.
+        if let Some(tag) = self.search.trim().strip_prefix('#').and_then(crate::tags::normalize) {
+            let matches: Vec<(usize, usize)> = (0..self.entries.len())
+                .filter(|&i| matches!(&self.entries[i], Entry::Line { time, .. } if self.has_tag(time, &tag)))
+                .map(|i| (i, 0))
+                .collect();
+            self.current_match = match self.current_match {
+                Some(cur) => matches.iter().find(|m| **m > cur).or(matches.first()).copied(),
+                None => matches.first().copied(),
+            };
+            self.scroll_to = self.current_match.map(|m| m.0);
+            return;
+        }
         let matches: Vec<(usize, usize)> = self
             .entries
             .iter()
@@ -117,6 +204,7 @@ impl LiveApp {
         actions: &mut Vec<EntryAction>,
         rename: &mut Option<Rename>,
         edit: &mut Option<EditText>,
+        tagging: &mut Option<TagEdit>,
     ) {
         match &self.entries[index] {
             Entry::Note(n) => {
@@ -195,22 +283,23 @@ impl LiveApp {
                                 r.focus = false;
                             }
                             // Clicking a button also takes the focus from the field in the same frame, so decide
-                            // after both are drawn: "This line" wins over the focus loss.
-                            let all = voice
-                                && ui
-                                    .small_button("All lines")
-                                    .on_hover_text("Rename this voice everywhere (Enter); an existing name merges both voices")
-                                    .clicked();
+                            // after both are drawn: a button wins over the focus loss.
                             let one = ui
-                                .small_button("This line")
-                                .on_hover_text("Give only this paragraph to that name; the voice keeps its name")
-                                .clicked();
+                                .small_button("This paragraph")
+                                .on_hover_text("Give only this paragraph to that name (Enter); the other lines keep theirs. The person is recognised by this name from now on.");
+                            let all = voice.then(|| {
+                                ui.small_button("All lines")
+                                    .on_hover_text("Rename this voice everywhere, earlier lines included; an existing name merges both voices")
+                            });
+                            // Pressing a button takes the focus from the field before the button reports its click
+                            // (on release): that focus loss must not save as "this paragraph".
+                            let on_button = one.hovered() || all.as_ref().is_some_and(|a| a.hovered());
                             if ui.input(|i| i.key_pressed(Key::Escape)) {
                                 actions.push(EntryAction::CancelRename);
-                            } else if one {
+                            } else if all.is_some_and(|a| a.clicked()) {
+                                actions.push(EntryAction::CommitRename { only_line: false });
+                            } else if one.clicked() || (edit.lost_focus() && !on_button) {
                                 actions.push(EntryAction::CommitRename { only_line: true });
-                            } else if all || edit.lost_focus() {
-                                actions.push(EntryAction::CommitRename { only_line: !voice });
                             }
                         }
                         None if note => {
@@ -233,12 +322,24 @@ impl LiveApp {
                     }
                     let time_text = RichText::new(time).size((self.px() - 2.0).max(9.0)).color(p.muted);
                     if self.has_audio && !note {
-                        // With a recording: click the time to hear that moment (again to stop).
+                        // With a recording: click the time, or the ▶ shown while the pointer is over the
+                        // paragraph, to hear that moment (again to stop).
                         let t = ui.add(Label::new(time_text).sense(Sense::click()).selectable(false));
                         if t.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                        if t.on_hover_text("Play this moment of the recording (click again to stop)").clicked() {
+                        let mut play = t.on_hover_text("Play this moment of the recording (click again to stop)").clicked();
+                        let playing = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok().is_some_and(|t| crate::playback::playing_at() == Some(t));
+                        if playing || self.hovered_entry == Some(index) {
+                            let (icon, tip) = if playing {
+                                (theme::icon(theme::ICON_STOP, "⏹"), "Stop playing")
+                            } else {
+                                (theme::icon(theme::ICON_PLAY, "▶"), "Play this paragraph from the recording")
+                            };
+                            let b = ui.add(egui::Button::new(icon.size((self.px() - 3.0).max(9.0)).color(p.muted)).small().frame(false));
+                            play |= b.on_hover_text(tip).clicked();
+                        }
+                        if play {
                             let seconds = match &self.entries[index] {
                                 Entry::Line { seconds, .. } => *seconds,
                                 _ => 0.0,
@@ -248,9 +349,13 @@ impl LiveApp {
                     } else {
                         ui.label(time_text);
                     }
+                    self.tag_chips(ui, index, time, p, actions, tagging);
                 });
                 let indent = avatar + 12.0;
                 egui::Frame::NONE.inner_margin(Margin { left: indent as i8, ..Default::default() }).show(ui, |ui| {
+                    if let Some(t) = tagging.as_mut().filter(|t| t.entry == index) {
+                        self.tag_picker(ui, t, p, actions);
+                    }
                     if let Some(e) = edit.as_mut().filter(|e| e.entry == index) {
                         // Editing the text in place: Enter saves, Shift+Enter breaks the line, Esc cancels,
                         // clicking elsewhere saves. Enter is taken before the field sees it.
@@ -321,6 +426,13 @@ impl LiveApp {
         let mut actions = Vec::new();
         let mut rename = self.rename.take();
         let mut edit = self.edit.take();
+        let mut tagging = self.tagging.take();
+        let mut hovered = None;
+        let generation = self.core.writer.generation();
+        if self.viewing.is_none() && generation != self.tags_generation {
+            self.tags_generation = generation;
+            self.reload_tags();
+        }
         egui::Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                 let origin = ui.min_rect().top();
@@ -334,8 +446,11 @@ impl LiveApp {
                         ui.allocate_space(egui::vec2(ui.available_width(), h));
                         continue;
                     }
-                    let resp = ui.scope(|ui| self.entry_ui(ui, i, p, &mut actions, &mut rename, &mut edit)).response;
+                    let resp = ui.scope(|ui| self.entry_ui(ui, i, p, &mut actions, &mut rename, &mut edit, &mut tagging)).response;
                     self.heights[i] = resp.rect.height();
+                    if resp.contains_pointer() {
+                        hovered = Some(i);
+                    }
                     if target {
                         ui.scroll_to_rect(resp.rect, Some(Align::Center));
                         self.scroll_to = None;
@@ -355,6 +470,24 @@ impl LiveApp {
         });
         self.rename = rename;
         self.edit = edit;
+        self.tagging = tagging;
+        self.hovered_entry = hovered;
+        if self.viewing.is_some() {
+            // A previous transcript is shown read-only: it can be listened to and tagged, not changed.
+            actions.retain(|a| {
+                matches!(
+                    a,
+                    EntryAction::Play(..)
+                        | EntryAction::TagOpen(_)
+                        | EntryAction::TagToggle(..)
+                        | EntryAction::TagAdd
+                        | EntryAction::TagClose
+                        | EntryAction::TagSearch(_)
+                )
+            });
+            self.rename = None;
+            self.edit = None;
+        }
         for a in actions {
             match a {
                 EntryAction::Rename(entry, id, name) => self.rename = Some(Rename { entry, speaker_id: id, name, focus: true }),
@@ -386,10 +519,35 @@ impl LiveApp {
                 EntryAction::Undo => self.undo_removal(),
                 EntryAction::Play(time, seconds) => {
                     let at = chrono::NaiveTime::parse_from_str(&time, "%H:%M:%S");
-                    if let (Some(audio), Ok(at)) = (self.core.writer.audio_path(), at) {
+                    let audio = match &self.viewing {
+                        Some(t) => Some(t.with_extension("mp3")).filter(|a| a.exists()),
+                        None => self.core.writer.audio_path(),
+                    };
+                    if let (Some(audio), Ok(at)) = (audio, at) {
                         crate::playback::toggle(self.core.clone(), audio, at, seconds as f64);
                     }
                 }
+                EntryAction::TagOpen(entry) => {
+                    if let Some(Entry::Line { time, .. }) = self.entries.get(entry) {
+                        self.tagging = Some(TagEdit { entry, time: time.clone(), text: String::new(), focus: true });
+                    }
+                }
+                EntryAction::TagToggle(time, tag) => self.toggle_tag(&time, &tag),
+                EntryAction::TagAdd => {
+                    let typed = self.tagging.as_mut().map(|t| (t.time.clone(), std::mem::take(&mut t.text)));
+                    if let Some((time, text)) = typed {
+                        if let Some(tag) = crate::tags::normalize(&text) {
+                            if !self.has_tag(&time, &tag) {
+                                self.toggle_tag(&time, &tag);
+                            }
+                        }
+                        if let Some(t) = self.tagging.as_mut() {
+                            t.focus = true;
+                        }
+                    }
+                }
+                EntryAction::TagClose => self.tagging = None,
+                EntryAction::TagSearch(tag) => self.open_tag_browser(Some(tag)),
                 EntryAction::Ask(time, label, text) => {
                     self.commit_removal(); // a removed paragraph must not reach Claude
                     self.answers_visible = true;
@@ -543,12 +701,19 @@ impl LiveApp {
             return;
         }
         let (time, start, seconds, text) = (time.clone(), *start, *seconds, text.clone());
-        let (target, final_name) = self.speaker_for_name(name, "");
+        let (mut target, mut final_name) = self.speaker_for_name(name, "");
         if final_name == old_name {
             return;
         }
+        // A name nobody has yet: a named voice from this paragraph, so the person keeps the name from now on.
+        let mut created = false;
+        if target.starts_with(LINE_LABEL) && self.viewing.is_none() {
+            if let Some((id, n)) = self.core.voice_from_line(name, start, seconds) {
+                (target, final_name, created) = (id, n, true);
+            }
+        }
         self.core.rename_line(&time, &old_name, &text, &final_name);
-        if !target.starts_with(LINE_LABEL) {
+        if !target.starts_with(LINE_LABEL) && !created {
             self.core.confirm_voice(&target, start, seconds); // a known voice learns from the correction
         }
         self.ensure_speaker(&target, &final_name);

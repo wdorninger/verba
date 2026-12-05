@@ -20,6 +20,7 @@ use crate::tray::{Tray, TrayAction};
 mod bars;
 mod settings;
 mod summary;
+mod tagging;
 mod tips;
 mod transcript;
 mod widgets;
@@ -79,6 +80,22 @@ struct Rename {
     focus: bool,
 }
 
+/// Tagging one paragraph: the picker shown under its name.
+struct TagEdit {
+    entry: usize,
+    time: String,
+    /// A new tag being typed (also filters the known tags).
+    text: String,
+    focus: bool,
+}
+
+/// The tag browser (toolbar 🏷): every tag, and the paragraphs with the chosen one in all transcripts.
+struct TagBrowser {
+    all: Vec<(String, usize)>,
+    selected: Option<String>,
+    hits: Vec<crate::tags::Hit>,
+}
+
 /// A paragraph's text edited in place.
 struct EditText {
     entry: usize,
@@ -99,6 +116,8 @@ pub struct LiveApp {
     events: Receiver<UiEvent>,
     tray: Option<(Tray, Receiver<TrayAction>)>,
     entries: Vec<Entry>,
+    /// Status messages (time, text), newest last: shown in the status bar, not in the transcript.
+    messages: Vec<(String, String)>,
     heights: Vec<f32>,
     layout_key: (u32, u32),
     speakers: HashMap<String, SpeakerUi>,
@@ -142,6 +161,18 @@ pub struct LiveApp {
     exclusion_checked: std::time::Instant,
     /// The current transcript has a recording, so a line's time can be clicked to hear it.
     has_audio: bool,
+    /// The paragraph under the mouse pointer (last frame): it shows the ▶ and tag buttons.
+    hovered_entry: Option<usize>,
+    /// Tags of the paragraphs shown (paragraph time -> tags), as in `<transcript>.tags`.
+    tags: HashMap<String, Vec<String>>,
+    /// Tags used so far, to pick from.
+    tag_library: crate::tags::Library,
+    tagging: Option<TagEdit>,
+    tag_browser: Option<TagBrowser>,
+    /// The live transcript the tags were read for (a new transcript reloads them).
+    tags_generation: u64,
+    /// A previous transcript shown read-only (⋯ → Load transcript); recording leaves it.
+    viewing: Option<PathBuf>,
 }
 
 impl LiveApp {
@@ -205,8 +236,16 @@ impl LiveApp {
             session_editing: false,
             focus_session: true,
             last_final: None,
+            messages: Vec::new(),
             exclusion_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             has_audio: false,
+            hovered_entry: None,
+            tags: HashMap::new(),
+            tag_library: crate::tags::Library::load(crate::config::root().join("tags.json")),
+            tagging: None,
+            tag_browser: None,
+            tags_generation: u64::MAX,
+            viewing: None,
         };
         if let Some((tray, _)) = &app.tray {
             let bindings = {
@@ -263,13 +302,14 @@ impl LiveApp {
         while let Ok(e) = self.events.try_recv() {
             match e {
                 UiEvent::Line { time, start, seconds, speaker_id, label, text } => {
+                    self.leave_view(); // recording again (e.g. a call started): the live transcript takes over
                     self.ensure_speaker(&speaker_id, &label); // the name may have changed elsewhere (rename, merge)
                     self.entries.push(Entry::Line { time, start, seconds, speaker_id, text });
                 }
                 UiEvent::Partial { label, text } => {
                     self.partials.insert(label, text);
                 }
-                UiEvent::Note(n) => self.entries.push(Entry::Note(n)),
+                UiEvent::Note(n) => self.status_message(n),
                 UiEvent::Screenshot { time, path, thumb } => {
                     let thumb = thumb.map(|(size, rgba)| {
                         let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
@@ -346,6 +386,7 @@ impl LiveApp {
     }
 
     fn new_transcript(&mut self) {
+        self.leave_view();
         self.clear();
         self.core.new_transcript();
     }
@@ -407,7 +448,10 @@ impl eframe::App for LiveApp {
             // Also catches windows opened since (summaries, toasts) and a changed setting.
             self.exclusion_checked = std::time::Instant::now();
             crate::screenshots::exclude_own_windows(self.core.cfg.lock().unwrap().bool("screenshots", "hide_window"));
-            self.has_audio = self.core.writer.audio_path().is_some();
+            self.has_audio = match &self.viewing {
+                Some(t) => t.with_extension("mp3").exists(),
+                None => self.core.writer.audio_path().is_some(),
+            };
         }
         if self.pending_removal.is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(10)) {
             self.commit_removal();
@@ -452,6 +496,10 @@ impl eframe::App for LiveApp {
         egui::Panel::top("toolbar").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
             self.toolbar(ui);
         });
+        // Outermost bottom panel: the status bar sits below everything.
+        egui::Panel::bottom("status_bar").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin { left: 14, right: 12, top: 2, bottom: 3 })).show(ui, |ui| {
+            self.status_bar(ui, p);
+        });
         egui::Panel::bottom("bottom").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin { left: 14, right: 12, top: 8, bottom: 10 })).show(ui, |ui| {
             self.bottom_bar(ui, p);
         });
@@ -467,6 +515,7 @@ impl eframe::App for LiveApp {
             self.transcript(ui, p);
         });
         self.settings_dialog(&ctx, p);
+        self.tags_window(&ctx, p);
         self.summary_windows(&ctx, p);
     }
 

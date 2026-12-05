@@ -72,6 +72,8 @@ pub const SETTING_KEYS: &[&str] = &[
     "summary.enabled",
     "summary.model",
     "summary.auto_after_call",
+    "claude.settings",
+    "claude.mcp_config",
     "answers.enabled",
     "answers.model",
     "answers.web_search",
@@ -97,6 +99,7 @@ pub const SETTING_KEYS: &[&str] = &[
     "recording.save_audio",
     "final.auto",
     "final.model",
+    "output.obsidian_folder",
     "capture.calls_only",
     "capture.auto_stop_minutes",
     "speakers.threshold",
@@ -125,9 +128,14 @@ pub struct Core {
     pub save_audio: AtomicBool,
     /// A recording being transcribed again: status text and share done.
     retranscribing: Mutex<Option<(String, f32)>>,
-    /// The final transcript being made (status text and share done), and the lock that runs them one by one.
+    /// The final transcript being made (status text and share done).
     finalizing: Mutex<Option<(String, f32)>>,
-    final_lock: Mutex<()>,
+    /// Recordings waiting for their final transcript (oldest first), and whether the worker runs.
+    final_queue: Mutex<(std::collections::VecDeque<PathBuf>, bool)>,
+    /// The final transcript waits: a call is being recorded or someone spoke recently.
+    final_paused: AtomicBool,
+    /// Copies of the transcripts in the Obsidian vault (`[output] obsidian_folder`).
+    pub obsidian: crate::obsidian::Mirror,
     pub calls_only: AtomicBool,
     pub call_app: Mutex<Option<String>>,
     /// Last transcribed line, or when recording (re)started: drives the auto stop after silence.
@@ -188,7 +196,9 @@ impl Core {
             save_audio: AtomicBool::new(cfg.bool("recording", "save_audio")),
             retranscribing: Mutex::new(None),
             finalizing: Mutex::new(None),
-            final_lock: Mutex::new(()),
+            final_queue: Mutex::new((std::collections::VecDeque::new(), false)),
+            final_paused: AtomicBool::new(false),
+            obsidian: crate::obsidian::Mirror::default(),
             calls_only: AtomicBool::new(cfg.bool("capture", "calls_only")),
             call_app: Mutex::new(None),
             last_speech: Mutex::new(Instant::now()),
@@ -215,7 +225,7 @@ impl Core {
         if let Some(n) = core.speakers.as_ref().and_then(|s| s.take_notice()) {
             core.ui.send(UiEvent::Note(n));
         }
-        core.ui.send(UiEvent::Note("Not recording yet: enter a session name if you like, then press Start".into()));
+        core.ui.send(UiEvent::Note("Not recording yet: enter a session name if you like, then press Record".into()));
         (core, rx)
     }
 
@@ -264,7 +274,7 @@ impl Core {
                 };
             }
             State::Paused if !self.started.load(Ordering::Relaxed) => {
-                parts.push("Ready – enter a session name and press Start".into())
+                parts.push("Ready – enter a session name and press Record".into())
             }
             State::Paused => parts.push("Paused".into()),
             State::Waiting => parts.push("Waiting for a call…".into()),
@@ -285,10 +295,30 @@ impl Core {
         if let Some((text, done)) = self.retranscribing.lock().unwrap().as_ref() {
             parts.push(format!("re-transcribing: {text} {:.0} %", done * 100.0));
         }
-        if let Some((text, done)) = self.finalizing.lock().unwrap().as_ref() {
-            parts.push(format!("final transcript: {text} {:.0} %", done * 100.0));
-        }
         parts.join(" · ")
+    }
+
+    /// Work in the background (final transcripts), for the status bar and the tray: None when idle.
+    pub fn background_status(&self) -> Option<String> {
+        let queued = self.final_queue.lock().unwrap().0.len();
+        let current = self.finalizing.lock().unwrap().clone();
+        let mut text = match current {
+            Some((text, done)) => {
+                let paused = if self.final_paused.load(Ordering::Relaxed) { " · paused for the call" } else { "" };
+                format!("Final {text} {:.0} %{paused}", done * 100.0)
+            }
+            None if queued > 0 => "Final transcript: starting".to_string(),
+            None => return None,
+        };
+        if queued > 0 {
+            text.push_str(&format!(" · {queued} queued"));
+        }
+        Some(text)
+    }
+
+    /// Recordings waiting for a final transcript, the one being made included.
+    pub fn final_jobs(&self) -> usize {
+        self.final_queue.lock().unwrap().0.len() + usize::from(self.finalizing())
     }
 
     pub fn delay(&self) -> f32 {
@@ -346,6 +376,13 @@ impl Core {
         };
         let time = start.format("%H:%M:%S").to_string();
         let line = format!("[{time}] [{label}] {text}");
+        // Spoken before Stop / New transcript but transcribed only now: it belongs to the finished transcript,
+        // not to the new one (nor its window or Claude's context).
+        if let Some(previous) = self.writer.previous_for(start) {
+            log::info!("[{time}] [{label}] ({} words) -> previous transcript", text.split_whitespace().count());
+            self.writer.append_to(&previous, &line);
+            return;
+        }
         // The text only at debug level: a paragraph removed later must not stay in the log.
         log::info!("[{time}] [{label}] ({} words)", text.split_whitespace().count());
         log::debug!("{line}");
@@ -389,9 +426,17 @@ impl Core {
         if !self.started.swap(true, Ordering::Relaxed) {
             log::info!("Recording started");
         }
-        self.manual_pause.fetch_xor(true, Ordering::Relaxed);
+        let paused = !self.manual_pause.fetch_xor(true, Ordering::Relaxed);
+        if !paused {
+            self.writer.mark_start(); // a transcript without a line yet starts now
+        }
         self.silence_paused.store(false, Ordering::Relaxed);
         self.apply_pause();
+    }
+
+    /// Whether Start was pressed for the current transcript (it is reset by New transcript / Stop).
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
     }
 
     /// Text for the pause button and tray item.
@@ -425,6 +470,10 @@ impl Core {
                 }
                 if self.calls_only.load(Ordering::Relaxed) {
                     self.writer.new_file(app);
+                }
+                // Unnamed voices are only for the call they were heard in.
+                if let Some(s) = &self.speakers {
+                    s.forget_unnamed();
                 }
                 self.ui.send(UiEvent::Note(format!("Call started ({app}) {stamp}")));
             }
@@ -489,12 +538,12 @@ impl Core {
     }
 
     pub fn summarize(self: &Arc<Self>, path: Option<PathBuf>, wait_for_backlog: bool) {
-        let model = {
+        let (model, setup) = {
             let c = self.cfg.lock().unwrap();
             if !c.bool("summary", "enabled") {
                 return;
             }
-            c.str("summary", "model")
+            (c.str("summary", "model"), crate::claude::ClaudeSetup::from_config(&c))
         };
         let path = path.unwrap_or_else(|| self.writer.path());
         self.ui.send(UiEvent::Summarizing(true));
@@ -510,7 +559,7 @@ impl Core {
                     }
                 }
                 let name = crate::file_name(&path);
-                let event = match crate::claude::summarize(&path, &model) {
+                let event = match crate::claude::summarize(&path, &model, &setup) {
                     Ok(out) => UiEvent::Summary {
                         title: format!("Summary – {name}"),
                         text: std::fs::read_to_string(&out).unwrap_or_default(),
@@ -571,6 +620,14 @@ impl Core {
         s.confirm(speaker_id, from, from + seconds as f64);
     }
 
+    /// A new name for one paragraph: a named voice made from its voiceprint (None if there is none).
+    pub fn voice_from_line(&self, name: &str, start: chrono::NaiveTime, seconds: f32) -> Option<(String, String)> {
+        let s = self.speakers.as_ref()?;
+        let at = Local::now().date_naive().and_time(start).and_local_timezone(Local).single()?;
+        let from = at.timestamp_millis() as f64 / 1000.0;
+        s.name_from_line(name, from, from + seconds as f64)
+    }
+
     /// A line's text edited in the window: file and Claude's context follow.
     pub fn edit_line(&self, time: &str, label: &str, old_text: &str, new_text: &str) {
         if let Err(e) = self.writer.edit_line(time, label, old_text, new_text) {
@@ -624,13 +681,16 @@ impl Core {
     pub fn new_transcript(&self) {
         let suffix = self.call_app.lock().unwrap().clone().unwrap_or_default();
         self.writer.new_file(&suffix);
+        if let Some(s) = &self.speakers {
+            s.forget_unnamed();
+        }
         self.answerer.reset_context();
         self.started.store(false, Ordering::Relaxed);
         self.manual_pause.store(true, Ordering::Relaxed);
         self.silence_paused.store(false, Ordering::Relaxed);
         self.apply_pause();
-        log::info!("New transcript started; waiting for Start");
-        self.ui.send(UiEvent::Note(format!("New transcript {} – press Start to record", Local::now().format("%H:%M"))));
+        log::info!("New transcript started; waiting for Record");
+        self.ui.send(UiEvent::Note(format!("New transcript {} – press Record to start", Local::now().format("%H:%M"))));
     }
 
     /// Names the session: appended to the transcript folder, which is renamed if it already exists.
@@ -664,75 +724,159 @@ impl Core {
         self.finalizing.lock().unwrap().is_some()
     }
 
-    /// While someone is speaking in a live recording, the final pass waits, so it doesn't slow the live
-    /// transcript down (both use the GPU).
+    /// While a call is being recorded, or someone spoke in a live recording recently, the final pass waits, so
+    /// it doesn't slow the live transcript down (both use the GPU and CPU).
     fn live_busy(&self) -> bool {
-        self.state() == State::Recording && self.last_speech.lock().unwrap().elapsed() < Duration::from_secs(120)
+        self.state() == State::Recording
+            && (self.call_app.lock().unwrap().is_some() || self.last_speech.lock().unwrap().elapsed() < Duration::from_secs(120))
     }
 
-    /// Makes `<transcript>_final.txt` for a recording (MP3 next to its transcript) in the background.
+    /// Blocks while the final pass has to give way to live recording.
+    fn final_wait(&self) {
+        if !self.live_busy() || self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.final_paused.swap(true, Ordering::Relaxed) {
+            log::info!("Final transcript paused: live recording goes first");
+            self.ui.repaint();
+        }
+        while self.live_busy() && !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if self.final_paused.swap(false, Ordering::Relaxed) {
+            log::info!("Final transcript continues");
+            self.ui.repaint();
+        }
+    }
+
+    /// The Obsidian vault folder, if set and present.
+    pub fn obsidian_folder(&self) -> Option<PathBuf> {
+        crate::obsidian::folder(&self.cfg.lock().unwrap().str("output", "obsidian_folder"))
+    }
+
+    /// Keeps the current transcript's note in the Obsidian vault up to date (every few seconds).
+    pub fn start_obsidian_mirror(self: &Arc<Self>) {
+        let core = self.clone();
+        let handle = std::thread::Builder::new()
+            .name("obsidian".into())
+            .spawn(move || {
+                while !core.stop.load(Ordering::Relaxed) {
+                    if let Some(folder) = core.obsidian_folder() {
+                        core.obsidian.sync(&folder, &core.writer.path());
+                    }
+                    for _ in 0..10 {
+                        if core.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+                // The last lines before quitting.
+                if let Some(folder) = core.obsidian_folder() {
+                    core.obsidian.sync(&folder, &core.writer.path());
+                }
+            })
+            .expect("spawn obsidian thread");
+        self.add_thread(handle, Duration::from_secs(2));
+    }
+
+    /// Queues `<transcript>_final.txt` for a recording (MP3 next to its transcript). Final transcripts are made
+    /// one after the other in the background, oldest first; a call being recorded pauses them.
     pub fn make_final(self: &Arc<Self>, audio: PathBuf) {
+        let start = {
+            let mut q = self.final_queue.lock().unwrap();
+            if q.0.contains(&audio) {
+                return;
+            }
+            q.0.push_back(audio.clone());
+            log::info!("Final transcript queued: {} ({} waiting)", crate::file_name(&audio), q.0.len());
+            !std::mem::replace(&mut q.1, true)
+        };
+        self.ui.repaint();
+        if !start {
+            return; // the worker takes it when it gets there
+        }
         let core = self.clone();
         std::thread::Builder::new()
             .name("final".into())
-            .spawn(move || {
-                let _one_at_a_time = core.final_lock.lock().unwrap();
-                let name = crate::file_name(&audio);
-                let (job, speech, threads, beam) = {
-                    let c = core.cfg.lock().unwrap();
-                    let job = crate::finalpass::FinalJob {
-                        audio: audio.clone(),
-                        model: c.str("final", "model"),
-                        backend: c.str("final", "backend"),
-                        language: c.str("whisper", "language"),
-                        vocabulary: c.str("whisper", "vocabulary"),
-                        voice_model: core.speakers.as_ref().map_or_else(|| c.str("speakers", "model"), |s| s.model().to_string()),
-                        named: core.speakers.as_ref().map(|s| s.named_voiceprints()).unwrap_or_default(),
-                        voice_threshold: core.speakers.as_ref().map_or(0.84, |s| s.threshold()),
-                        cluster_threshold: c.f64("final", "cluster_threshold") as f32,
-                        int8: c.bool("experimental", "int8_models"),
-                        parallel: c.bool("experimental", "parallel_diarization"),
-                        voice_threads: c.i64("speakers", "threads") as i32,
-                    };
-                    let speech = crate::retranscribe::SpeechParams {
-                        silence_seconds: c.f64("segmenter", "silence_seconds"),
-                        min_speech_seconds: c.f64("segmenter", "min_speech_seconds"),
-                        min_rms: c.f64("segmenter", "min_rms") as f32,
-                        noise_ratio: c.f64("segmenter", "noise_ratio") as f32,
-                    };
-                    (job, speech, c.i64("whisper", "cpu_threads") as i32, c.i64("whisper", "beam_size") as i32)
+            .spawn(move || loop {
+                let next = {
+                    let mut q = core.final_queue.lock().unwrap();
+                    match q.0.pop_front() {
+                        Some(a) => a,
+                        None => {
+                            q.1 = false;
+                            return;
+                        }
+                    }
                 };
-                log::info!("Final transcript of {name} with '{}' ({})", job.model, job.backend);
-                let mut progress = |text: &str, done: f32| {
-                    let mut waited = false;
-                    while core.live_busy() && !core.stop.load(Ordering::Relaxed) {
-                        *core.finalizing.lock().unwrap() = Some(("waiting for a pause in the call".into(), done));
-                        core.ui.repaint();
-                        waited = true;
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                    if waited {
-                        log::info!("Final transcript continues");
-                    }
-                    *core.finalizing.lock().unwrap() = Some((text.to_string(), done));
-                    core.ui.repaint();
-                };
-                let result = crate::finalpass::run(&job, speech, threads, beam, &mut progress);
-                *core.finalizing.lock().unwrap() = None;
-                core.ui.repaint();
-                match result {
-                    Ok((out, voices)) => {
-                        let file = crate::file_name(&out);
-                        core.ui.send(UiEvent::Note(format!("Final transcript ready ({voices} call voice(s)): {file}")));
-                        core.ui.send(UiEvent::FinalReady(out));
-                    }
-                    Err(e) => {
-                        log::error!("Final transcript of {name} failed: {e:#}");
-                        core.ui.send(UiEvent::Note(format!("Final transcript of {name} failed: {e:#}")));
-                    }
+                if core.stop.load(Ordering::Relaxed) {
+                    continue; // quitting: drop the rest of the queue
                 }
+                core.final_one(next);
             })
             .expect("spawn final thread");
+    }
+
+    /// Makes one final transcript (on the final thread).
+    fn final_one(self: &Arc<Self>, audio: PathBuf) {
+        let core = self;
+        let name = crate::file_name(&audio);
+        let short = audio.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
+        let (job, speech, threads, beam) = {
+            let c = core.cfg.lock().unwrap();
+            let job = crate::finalpass::FinalJob {
+                audio: audio.clone(),
+                model: c.str("final", "model"),
+                backend: c.str("final", "backend"),
+                language: c.str("whisper", "language"),
+                vocabulary: c.str("whisper", "vocabulary"),
+                voice_model: core.speakers.as_ref().map_or_else(|| c.str("speakers", "model"), |s| s.model().to_string()),
+                named: core.speakers.as_ref().map(|s| s.named_voiceprints()).unwrap_or_default(),
+                voice_threshold: core.speakers.as_ref().map_or(0.84, |s| s.threshold()),
+                cluster_threshold: c.f64("final", "cluster_threshold") as f32,
+                int8: c.bool("experimental", "int8_models"),
+                parallel: c.bool("experimental", "parallel_diarization"),
+                voice_threads: c.i64("speakers", "threads") as i32,
+            };
+            let speech = crate::retranscribe::SpeechParams {
+                silence_seconds: c.f64("segmenter", "silence_seconds"),
+                min_speech_seconds: c.f64("segmenter", "min_speech_seconds"),
+                min_rms: c.f64("segmenter", "min_rms") as f32,
+                noise_ratio: c.f64("segmenter", "noise_ratio") as f32,
+            };
+            (job, speech, c.i64("whisper", "cpu_threads") as i32, c.i64("whisper", "beam_size") as i32)
+        };
+        log::info!("Final transcript of {name} with '{}' ({})", job.model, job.backend);
+        *core.finalizing.lock().unwrap() = Some((format!("{short}: starting"), 0.0));
+        let mut progress = |text: &str, done: f32| {
+            *core.finalizing.lock().unwrap() = Some((format!("{short}: {text}"), done));
+            core.ui.repaint();
+        };
+        let result = crate::finalpass::run(&job, speech, threads, beam, &mut progress, &|| core.final_wait());
+        *core.finalizing.lock().unwrap() = None;
+        core.ui.repaint();
+        match result {
+            Ok((out, voices)) => {
+                let file = crate::file_name(&out);
+                let vault = match core.obsidian_folder() {
+                    Some(folder) => match core.obsidian.refresh(&folder, &out) {
+                        Ok(_) => ", also in Obsidian",
+                        Err(e) => {
+                            log::error!("Could not put the final transcript into the vault: {e}");
+                            ", could not copy it to Obsidian"
+                        }
+                    },
+                    None => "",
+                };
+                core.ui.send(UiEvent::Note(format!("Final transcript ready ({voices} call voice(s)){vault}: {file}")));
+                core.ui.send(UiEvent::FinalReady(out));
+            }
+            Err(e) => {
+                log::error!("Final transcript of {name} failed: {e:#}");
+                core.ui.send(UiEvent::Note(format!("Final transcript of {name} failed: {e:#}")));
+            }
+        }
     }
 
     /// The current transcript's recording, if audio is being (or was) saved for it.

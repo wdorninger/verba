@@ -26,18 +26,27 @@ const LEAD: f64 = 0.5;
 const TAIL: f64 = 1.0;
 const MAX_SECONDS: f64 = 30.0;
 
-/// The playback running now; clicking again stops it.
-static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// The playback running now (its stop flag and the moment played); clicking it again stops it.
+static CURRENT: Mutex<Option<(Arc<AtomicBool>, NaiveTime)>> = Mutex::new(None);
 
-/// Plays `seconds` of the recording from the time of day `at` (with a little before and after), or stops the
-/// playback that is running.
+/// The moment being played, if any (the window shows ⏹ on that paragraph).
+pub fn playing_at() -> Option<NaiveTime> {
+    CURRENT.lock().unwrap().as_ref().map(|c| c.1)
+}
+
+/// Plays `seconds` of the recording from the time of day `at` (with a little before and after). The same
+/// moment again stops it; another moment stops the running playback and plays that one.
 pub fn toggle(core: Arc<Core>, audio: PathBuf, at: NaiveTime, seconds: f64) {
-    if let Some(stop) = CURRENT.lock().unwrap().take() {
+    if let Some((stop, was)) = CURRENT.lock().unwrap().take() {
         stop.store(true, Ordering::Relaxed);
-        return;
+        if was == at {
+            core.ui.repaint();
+            return;
+        }
     }
     let stop = Arc::new(AtomicBool::new(false));
-    *CURRENT.lock().unwrap() = Some(stop.clone());
+    *CURRENT.lock().unwrap() = Some((stop.clone(), at));
+    core.ui.repaint();
     std::thread::Builder::new()
         .name("playback".into())
         .spawn(move || {
@@ -46,9 +55,11 @@ pub fn toggle(core: Arc<Core>, audio: PathBuf, at: NaiveTime, seconds: f64) {
                 core.ui.send(UiEvent::Note(format!("Could not play this moment: {e}")));
             }
             let mut current = CURRENT.lock().unwrap();
-            if current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+            if current.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &stop)) {
                 *current = None;
             }
+            drop(current);
+            core.ui.repaint();
         })
         .expect("spawn playback thread");
 }

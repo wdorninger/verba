@@ -14,6 +14,8 @@ mod hotkeys;
 mod logger;
 mod markdown;
 mod models;
+mod obsidian;
+mod tags;
 mod openvino;
 mod playback;
 mod profiles;
@@ -29,6 +31,7 @@ mod transcriber;
 mod tray;
 mod ui;
 mod voiceeval;
+mod voicelab;
 mod whisper;
 mod writer;
 
@@ -183,7 +186,7 @@ fn final_file(args: &[String], path: &str) -> anyhow::Result<()> {
             last = line;
         }
     };
-    let (out, _) = finalpass::run(&job, speech, cfg.i64("whisper", "cpu_threads") as i32, cfg.i64("whisper", "beam_size") as i32, &mut progress)?;
+    let (out, _) = finalpass::run(&job, speech, cfg.i64("whisper", "cpu_threads") as i32, cfg.i64("whisper", "beam_size") as i32, &mut progress, &|| {})?;
     println!("written to {}
 ", out.display());
     print!("{}", std::fs::read_to_string(&out)?);
@@ -228,6 +231,7 @@ fn main() {
     let (chunk_tx, chunk_rx) = crossbeam_channel::unbounded();
     let (core, ui_events) = Core::new(cfg, capture.clone(), chunk_rx.clone());
     let core = Arc::new(core);
+    core.start_obsidian_mirror();
 
     // Threads joined on shutdown, in this order, each with how long it may take to finish.
     let mut senders = HashMap::new();
@@ -299,7 +303,7 @@ fn main() {
         spawn("screenshots", move || screenshots::run_auto(core));
     }
 
-    let icon = egui::IconData { rgba: theme::mic_icon(64, [0x2f, 0x6f, 0xd6]), width: 64, height: 64 };
+    let icon = egui::IconData { rgba: theme::mic_icon(64, theme::APP_BLUE), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(concat!("Verba ", env!("CARGO_PKG_VERSION"), " - Transcribe"))
