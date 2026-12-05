@@ -1,9 +1,10 @@
-//! Plays a moment of the saved recording (click a line's time in the window), to check a word before
-//! correcting it. The recording's `.timeline` maps the time of day to a position in the MP3. While it plays,
+//! Plays the saved recording from a paragraph on (click its time or ▶ in the window) until stopped, e.g. to
+//! check a word before correcting it. The recording's `.timeline` maps the time of day to a position in the MP3. While it plays,
 //! the speaker capture ignores its own output (`Core::playback_until`), so the playback isn't transcribed.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,22 +22,40 @@ use symphonia::core::units::Time;
 use crate::app::{Core, UiEvent};
 use crate::finalpass::Timeline;
 
-/// Seconds played before the line starts and after it ends.
+/// Seconds played before the paragraph starts.
 const LEAD: f64 = 0.5;
-const TAIL: f64 = 1.0;
-const MAX_SECONDS: f64 = 30.0;
+/// Decoded audio kept ready ahead of the speakers.
+const AHEAD: f64 = 2.0;
+/// Level playback is brought to (RMS of speech), and the most it is amplified: recordings of calls are often
+/// quiet, and the two channels (mic, speakers) are rarely loud at the same time.
+const TARGET_RMS: f32 = 0.12;
+const MAX_GAIN: f32 = 8.0;
 
-/// The playback running now (its stop flag and the moment played); clicking it again stops it.
+/// The playback running now (its stop flag and the moment it started from); clicking it again stops it.
 static CURRENT: Mutex<Option<(Arc<AtomicBool>, NaiveTime)>> = Mutex::new(None);
 
-/// The moment being played, if any (the window shows ⏹ on that paragraph).
+/// The moment the playback started from, if one runs (the window shows ⏹ on that paragraph).
 pub fn playing_at() -> Option<NaiveTime> {
     CURRENT.lock().unwrap().as_ref().map(|c| c.1)
 }
 
-/// Plays `seconds` of the recording from the time of day `at` (with a little before and after). The same
-/// moment again stops it; another moment stops the running playback and plays that one.
-pub fn toggle(core: Arc<Core>, audio: PathBuf, at: NaiveTime, seconds: f64) {
+/// Stops the playback, if one runs.
+pub fn stop() {
+    if let Some((stop, _)) = CURRENT.lock().unwrap().take() {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The recording of a transcript (`x.txt` and `x_final.txt` → `x.mp3`), if there is one.
+pub fn audio_for(transcript: &Path) -> Option<PathBuf> {
+    let stem = transcript.file_stem()?.to_string_lossy().into_owned();
+    let stem = stem.strip_suffix("_final").unwrap_or(&stem);
+    Some(transcript.with_file_name(format!("{stem}.mp3"))).filter(|a| a.exists())
+}
+
+/// Plays the recording from the time of day `at` (a moment before) on, until stopped or the recording ends.
+/// The same moment again stops it; another moment stops the running playback and starts from there.
+pub fn toggle(core: Arc<Core>, audio: PathBuf, at: NaiveTime) {
     if let Some((stop, was)) = CURRENT.lock().unwrap().take() {
         stop.store(true, Ordering::Relaxed);
         if was == at {
@@ -50,7 +69,7 @@ pub fn toggle(core: Arc<Core>, audio: PathBuf, at: NaiveTime, seconds: f64) {
     std::thread::Builder::new()
         .name("playback".into())
         .spawn(move || {
-            if let Err(e) = play(&core, &audio, at, seconds, &stop) {
+            if let Err(e) = play(&core, &audio, at, &stop) {
                 log::warn!("Playback: {e:#}");
                 core.ui.send(UiEvent::Note(format!("Could not play this moment: {e}")));
             }
@@ -70,114 +89,187 @@ fn offset_of(timeline: &Timeline, at: NaiveTime) -> Option<f64> {
     timeline.offset(date.and_time(at), f64::MAX)
 }
 
-fn play(core: &Core, audio: &Path, at: NaiveTime, seconds: f64, stop: &AtomicBool) -> Result<()> {
+/// Brings quiet recordings up to a comfortable level, following the level smoothly (silence is not boosted).
+struct Leveler {
+    rms: Option<f32>,
+}
+
+impl Leveler {
+    fn apply(&mut self, block: &mut [f32]) {
+        if block.is_empty() {
+            return;
+        }
+        let rms = (block.iter().map(|v| v * v).sum::<f32>() / block.len() as f32).sqrt();
+        if rms > 0.003 {
+            self.rms = Some(match self.rms {
+                Some(r) => r * 0.8 + rms * 0.2,
+                None => rms,
+            });
+        }
+        let gain = self.rms.map_or(1.0, |r| (TARGET_RMS / r).clamp(1.0, MAX_GAIN));
+        for v in block.iter_mut() {
+            *v = (*v * gain).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+fn play(core: &Core, audio: &Path, at: NaiveTime, stop: &AtomicBool) -> Result<()> {
     let timeline = Timeline::parse(&std::fs::read_to_string(audio.with_extension("timeline")).unwrap_or_default());
     let offset = offset_of(&timeline, at).context("this moment is not in the recording")?;
     let from = (offset - LEAD).max(0.0);
-    let length = (seconds.max(1.0) + LEAD + TAIL).min(MAX_SECONDS);
-    let (mono, rate) = decode_range(audio, from, length)?;
-    anyhow::ensure!(!mono.is_empty(), "this moment is not in the recording yet");
+    let mut reader = Reader::open(audio, from)?;
 
     let device = cpal::default_host().default_output_device().context("no speaker device")?;
     let config = device.default_output_config()?;
     anyhow::ensure!(config.sample_format() == cpal::SampleFormat::F32, "unsupported speaker format {:?}", config.sample_format());
     let out_rate = config.sample_rate();
     let channels = config.channels().max(1) as usize;
-    let samples = if out_rate == rate {
-        mono
-    } else {
-        sherpa_onnx::LinearResampler::create(rate as i32, out_rate as i32)
-            .with_context(|| format!("no resampler for {rate} Hz"))?
-            .resample(&mono, true)
-    };
-    let total = samples.len();
-    let played = Arc::new(Mutex::new(0usize));
-    let position = played.clone();
+    let queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let feed = queue.clone();
     let stream = device.build_output_stream::<f32, _, _>(
         config.into(),
         move |data, _| {
-            let mut pos = position.lock().unwrap();
+            let mut q = feed.lock().unwrap();
             for frame in data.chunks_mut(channels) {
-                let v = samples.get(*pos).copied().unwrap_or(0.0);
-                frame.fill(v);
-                *pos += 1;
+                frame.fill(q.pop_front().unwrap_or(0.0));
             }
         },
         |e| log::warn!("Playback stream error: {e}"),
         None,
     )?;
-    // The speaker capture would record this: it skips what it hears until the end (+ a margin).
-    let duration = Duration::from_secs_f64(total as f64 / out_rate as f64);
-    core.ignore_speakers_for(duration + Duration::from_millis(500));
-    stream.play()?;
-    log::info!("Playing {:.1} s of {} from {from:.1} s", duration.as_secs_f64(), crate::file_name(audio));
-    while *played.lock().unwrap() < total && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(50));
+    let mut resampler: Option<(u32, sherpa_onnx::LinearResampler)> = None;
+    let mut leveler = Leveler { rms: None };
+    let mut ended = false;
+    let mut started = false;
+    let queued = |q: &Mutex<VecDeque<f32>>| q.lock().unwrap().len() as f64 / out_rate as f64;
+    log::info!("Playing {} from {from:.1} s", crate::file_name(audio));
+    while !stop.load(Ordering::Relaxed) {
+        let ahead = queued(&queue);
+        if !ended && ahead < AHEAD {
+            match reader.next_block()? {
+                Some((mut block, rate)) => {
+                    if rate != out_rate {
+                        if resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
+                            let r = sherpa_onnx::LinearResampler::create(rate as i32, out_rate as i32)
+                                .with_context(|| format!("no resampler for {rate} Hz"))?;
+                            resampler = Some((rate, r));
+                        }
+                        block = resampler.as_ref().unwrap().1.resample(&block, false);
+                    }
+                    leveler.apply(&mut block);
+                    queue.lock().unwrap().extend(block);
+                }
+                None => ended = true,
+            }
+            continue;
+        }
+        if !started {
+            stream.play()?;
+            started = true;
+        }
+        // The speaker capture would record this: it skips what it hears while playing (+ a margin).
+        core.ignore_speakers_for(Duration::from_secs_f64(ahead + 0.5));
+        if ended && ahead <= 0.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    if !started && !stop.load(Ordering::Relaxed) {
+        anyhow::bail!("this moment is not in the recording yet");
     }
     drop(stream);
     core.ignore_speakers_for(Duration::from_millis(500));
     Ok(())
 }
 
-/// Decodes `length` seconds from `from` seconds into the recording, channels mixed; returns the samples and
-/// their rate. Seeks when the file allows it, else decodes from the start.
-fn decode_range(path: &Path, from: f64, length: f64) -> Result<(Vec<f32>, u32)> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .context("not an audio file symphonia can read")?;
-    let track = format.default_track(TrackType::Audio).context("no audio track")?;
-    let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("no audio codec parameters")?;
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
-    let track_id = track.id;
+/// Reads a recording from a position on, in blocks of mono samples (channels added up: left = mic, right =
+/// speakers, rarely loud at the same time). Seeks when the file allows it, else decodes from the start.
+struct Reader {
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
+    track_id: u32,
+    from: f64,
+    /// Frames still to skip before `from` (after a seek: where it landed vs. `from`), once the rate is known.
+    skip: Option<u64>,
+    seek_skip: Option<i64>,
+    interleaved: Vec<f32>,
+}
 
-    // Frames still to skip before `from` (after a seek: the difference between where it landed and `from`).
-    let mut skip: Option<u64> = None;
-    let mut seeked_rate_skip: Option<i64> = None;
-    if let Some(time) = Time::try_from_secs_f64(from) {
-        if let Ok(s) = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) }) {
-            seeked_rate_skip = Some((s.required_ts.get() - s.actual_ts.get()).max(0));
-            decoder.reset();
+impl Reader {
+    fn open(path: &Path, from: f64) -> Result<Reader> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
         }
+        let mut format = symphonia::default::get_probe()
+            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+            .context("not an audio file symphonia can read")?;
+        let track = format.default_track(TrackType::Audio).context("no audio track")?;
+        let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("no audio codec parameters")?;
+        let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
+        let track_id = track.id;
+        let mut seek_skip = None;
+        if let Some(time) = Time::try_from_secs_f64(from) {
+            if let Ok(s) = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) }) {
+                seek_skip = Some((s.required_ts.get() - s.actual_ts.get()).max(0));
+                decoder.reset();
+            }
+        }
+        Ok(Reader { format, decoder, track_id, from, skip: None, seek_skip, interleaved: Vec::new() })
     }
-    let mut out = Vec::new();
-    let mut rate = 0u32;
-    let mut interleaved: Vec<f32> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(DecodeError::IoError(_)) => break, // the end of a file that is still being written
-            Err(e) => return Err(e.into()),
-        };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let buf = match decoder.decode(&packet) {
-            Ok(b) => b,
-            Err(DecodeError::DecodeError(_)) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let n = buf.spec().channels().count().max(1);
-        rate = buf.spec().rate();
-        let remaining = skip.get_or_insert_with(|| match seeked_rate_skip {
-            Some(frames) => frames as u64,
-            None => (from * rate as f64) as u64,
-        });
-        interleaved.resize(buf.samples_interleaved(), 0.0);
-        buf.copy_to_slice_interleaved(&mut interleaved);
-        for frame in interleaved.chunks_exact(n) {
-            if *remaining > 0 {
-                *remaining -= 1;
+
+    /// The next decoded block and its rate; None at the end (of a file still being written: so far).
+    fn next_block(&mut self) -> Result<Option<(Vec<f32>, u32)>> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(None),
+                Err(DecodeError::IoError(_)) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if packet.track_id != self.track_id {
                 continue;
             }
-            out.push(frame.iter().sum::<f32>() / n as f32);
+            let buf = match self.decoder.decode(&packet) {
+                Ok(b) => b,
+                Err(DecodeError::DecodeError(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let n = buf.spec().channels().count().max(1);
+            let rate = buf.spec().rate();
+            let (from, seek_skip) = (self.from, self.seek_skip);
+            let remaining = self.skip.get_or_insert_with(|| match seek_skip {
+                Some(frames) => frames as u64,
+                None => (from * rate as f64) as u64,
+            });
+            self.interleaved.resize(buf.samples_interleaved(), 0.0);
+            buf.copy_to_slice_interleaved(&mut self.interleaved);
+            let mut out = Vec::with_capacity(self.interleaved.len() / n);
+            for frame in self.interleaved.chunks_exact(n) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    continue;
+                }
+                out.push(frame.iter().sum::<f32>().clamp(-1.0, 1.0));
+            }
+            if !out.is_empty() {
+                return Ok(Some((out, rate)));
+            }
         }
+    }
+}
+
+/// Decodes `length` seconds from `from` seconds into the recording (channels added up); returns the samples
+/// and their rate.
+#[cfg(test)]
+fn decode_range(path: &Path, from: f64, length: f64) -> Result<(Vec<f32>, u32)> {
+    let mut reader = Reader::open(path, from)?;
+    let (mut out, mut rate) = (Vec::new(), 0);
+    while let Some((block, r)) = reader.next_block()? {
+        rate = r;
+        out.extend(block);
         if out.len() as f64 >= length * rate as f64 {
             out.truncate((length * rate as f64) as usize);
             break;
@@ -223,3 +315,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

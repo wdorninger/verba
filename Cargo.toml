@@ -1,6 +1,6 @@
 [package]
 name = "verba"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ bzip2 = "0.6.1"
 chrono = "0.4.45"
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
+docx-rs = "0.4.22"
 eframe = "0.37.0"
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
@@ -52,3 +53,6 @@ winresource = "0.1"   # program icon and version details in verba.exe
 [patch.crates-io]
 # Bundled bindings fixed for Windows, so no bindgen/libclang is needed (see vendor/whisper-rs-sys/PATCHED.md).
 whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
+
+[dev-dependencies]
+zip = "8"

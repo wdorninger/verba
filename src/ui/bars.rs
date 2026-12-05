@@ -48,7 +48,7 @@ impl LiveApp {
                     }
                     let can_open = !self.core.started();
                     let r = ui.add_enabled(can_open, egui::Button::new("Load transcript…"));
-                    let r = r.on_hover_text("Loads a saved transcript and shows it here as it looked while recording (read-only), with its screenshots and Claude's answers.");
+                    let r = r.on_hover_text("Loads a saved transcript and shows it here as it looked while recording, with its screenshots and Claude's answers. Corrections you make are saved to that file.");
                     if r.on_disabled_hover_text("Stop recording first (⏹)").clicked() {
                         let start = self.core.writer.directory().clone();
                         if let Some(f) = rfd::FileDialog::new().add_filter("Transcript", &["txt"]).set_directory(start).pick_file() {
@@ -258,6 +258,14 @@ Set [whisper] backend = \"gpu\" (or ⚙ Settings → Run on) for faster transcri
             ui.set_min_height(18.0);
             let background = self.core.background_status();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // A playback runs on until stopped, also when its paragraph is scrolled away: stop it here.
+                if let Some(at) = crate::playback::playing_at() {
+                    if ui.small_button("⏹ Stop").on_hover_text("Stop the playback").clicked() {
+                        crate::playback::stop();
+                    }
+                    ui.label(small(&format!("▶ Playing from {}", at.format("%H:%M:%S"))));
+                    ui.add_space(12.0);
+                }
                 if let Some(b) = &background {
                     let waiting = b.contains("paused");
                     if !waiting {

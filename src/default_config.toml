@@ -63,8 +63,14 @@ preview_tail_seconds = 0     # live preview: transcribe only the last N seconds 
 enabled = false          # always off at startup; switch Claude on in the window for the session (summaries + answers via the Claude Code CLI)
 model = "sonnet"         # model passed to `claude --model`
 auto_after_call = false  # summarize automatically when a call ends (calls-only mode)
+language = ""            # language of summaries, e.g. "English"; "" = the transcript's main language
+instructions = ""        # your own instructions for how the summary should look (added to Verba's prompt)
+markdown = true          # save <transcript>_summary.md
+word = false             # save <transcript>_summary.docx (Word)
 
 [claude]
+exe = ""                 # the Claude Code program (claude.exe); "" = look on PATH and in the usual install folders
+searched = false         # set once Verba looked for Claude Code and its MCP servers (at the first start)
 settings = ""            # Claude Code settings file for Verba's calls (e.g. a .claude\settings.local.json): permissions,
                          # env, hooks; relative to Verba's folder; "" = none
 mcp_config = ""          # MCP servers (connections) Claude may use for answers and summaries, as in a .mcp.json

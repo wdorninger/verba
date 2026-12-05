@@ -66,8 +66,8 @@ pub(super) enum EntryAction {
     CancelEdit,
     Remove(usize),
     Undo,
-    /// Play the recording at this time of day for this many seconds.
-    Play(String, f32),
+    /// Play the recording from this time of day on (until stopped).
+    Play(String),
     /// Open the tag picker on a paragraph; add or remove a tag (paragraph time, tag); add the typed tag; close.
     TagOpen(usize),
     TagToggle(String, String),
@@ -89,7 +89,7 @@ fn saved_speaker_id(label: &str) -> String {
 }
 
 impl LiveApp {
-    /// Load transcript (⋯ menu): shows a saved transcript read-only, the way it looked while recording: its paragraphs in order with the
+    /// Load transcript (⋯ menu): shows a saved transcript (corrections go to its file), the way it looked while recording: its paragraphs in order with the
     /// speakers' names and colours, notes and bookmarks, screenshots as thumbnails and Claude's answers.
     pub(super) fn open_previous(&mut self, ctx: &egui::Context, path: PathBuf) {
         let lines = match crate::writer::read_transcript(&path) {
@@ -103,7 +103,7 @@ impl LiveApp {
         self.cards.clear();
         self.speakers.retain(|id, _| FIXED_IDS.contains(&id.as_str()));
         let name = crate::file_name(&path);
-        self.status_message(format!("{name} – read-only. Press ● to record a new transcript."));
+        self.status_message(format!("{name} loaded: changes are saved to it. Press ● to record a new transcript."));
         let folder = path.parent().map(PathBuf::from).unwrap_or_default();
         let times: Vec<Option<chrono::NaiveTime>> =
             lines.iter().map(|l| chrono::NaiveTime::parse_from_str(&l.time, "%H:%M:%S").ok()).collect();
@@ -130,7 +130,7 @@ impl LiveApp {
             self.cards.push(Card { qid: u64::MAX - qid as u64, time, label, question, state: AnswerState::Done(answer) });
         }
         self.answers_visible = !self.cards.is_empty();
-        self.has_audio = path.with_extension("mp3").exists();
+        self.has_audio = crate::playback::audio_for(&path).is_some();
         self.viewing = Some(path);
         self.reload_tags();
         self.scroll_to = Some(0);
@@ -328,23 +328,19 @@ impl LiveApp {
                         if t.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                        let mut play = t.on_hover_text("Play this moment of the recording (click again to stop)").clicked();
+                        let mut play = t.on_hover_text("Play the recording from here on (click again, or ⏹, to stop)").clicked();
                         let playing = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok().is_some_and(|t| crate::playback::playing_at() == Some(t));
                         if playing || self.hovered_entry == Some(index) {
                             let (icon, tip) = if playing {
-                                (theme::icon(theme::ICON_STOP, "⏹"), "Stop playing")
+                                (theme::icon(theme::ICON_STOP, "⏹"), "Stop playback")
                             } else {
-                                (theme::icon(theme::ICON_PLAY, "▶"), "Play this paragraph from the recording")
+                                (theme::icon(theme::ICON_PLAY, "▶"), "Play the recording from this paragraph on, until you stop it")
                             };
                             let b = ui.add(egui::Button::new(icon.size((self.px() - 3.0).max(9.0)).color(p.muted)).small().frame(false));
                             play |= b.on_hover_text(tip).clicked();
                         }
                         if play {
-                            let seconds = match &self.entries[index] {
-                                Entry::Line { seconds, .. } => *seconds,
-                                _ => 0.0,
-                            };
-                            actions.push(EntryAction::Play(time.clone(), seconds));
+                            actions.push(EntryAction::Play(time.clone()));
                         }
                     } else {
                         ui.label(time_text);
@@ -473,20 +469,9 @@ impl LiveApp {
         self.tagging = tagging;
         self.hovered_entry = hovered;
         if self.viewing.is_some() {
-            // A previous transcript is shown read-only: it can be listened to and tagged, not changed.
-            actions.retain(|a| {
-                matches!(
-                    a,
-                    EntryAction::Play(..)
-                        | EntryAction::TagOpen(_)
-                        | EntryAction::TagToggle(..)
-                        | EntryAction::TagAdd
-                        | EntryAction::TagClose
-                        | EntryAction::TagSearch(_)
-                )
-            });
-            self.rename = None;
-            self.edit = None;
+            // A loaded transcript can be edited, renamed, redacted, tagged and listened to; its changes go to its
+            // file. Asking Claude works on the live call only.
+            actions.retain(|a| !matches!(a, EntryAction::Ask(..)));
         }
         for a in actions {
             match a {
@@ -517,14 +502,14 @@ impl LiveApp {
                     break; // later actions refer to indices that may have moved
                 }
                 EntryAction::Undo => self.undo_removal(),
-                EntryAction::Play(time, seconds) => {
+                EntryAction::Play(time) => {
                     let at = chrono::NaiveTime::parse_from_str(&time, "%H:%M:%S");
                     let audio = match &self.viewing {
-                        Some(t) => Some(t.with_extension("mp3")).filter(|a| a.exists()),
+                        Some(t) => crate::playback::audio_for(t),
                         None => self.core.writer.audio_path(),
                     };
                     if let (Some(audio), Ok(at)) = (audio, at) {
-                        crate::playback::toggle(self.core.clone(), audio, at, seconds as f64);
+                        crate::playback::toggle(self.core.clone(), audio, at);
                     }
                 }
                 EntryAction::TagOpen(entry) => {
@@ -562,6 +547,16 @@ impl LiveApp {
         let name = name.trim();
         let old_name = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
         if name.is_empty() || old_name == name {
+            return;
+        }
+        if let Some(path) = self.viewing.clone() {
+            // A loaded transcript: its lines get the new name in its file; voices are not touched.
+            if let Err(e) = crate::writer::rename_in(&path, &old_name, name) {
+                self.status_message(format!("Could not save the change: {e}"));
+                return;
+            }
+            let target = saved_speaker_id(name);
+            self.relabel(speaker_id, &target, name.to_string());
             return;
         }
         if speaker_id.starts_with(LINE_LABEL) {
@@ -615,7 +610,16 @@ impl LiveApp {
             return;
         }
         let label = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
-        self.core.edit_line(time, &label, text, &new_text);
+        match &self.viewing {
+            Some(path) => {
+                if let Err(e) = crate::writer::edit_line_in(path, time, &label, text, &new_text) {
+                    self.status_message(format!("Could not save the change: {e}"));
+                    return;
+                }
+                log::info!("Line {time} [{label}] edited in {}", crate::file_name(path));
+            }
+            None => self.core.edit_line(time, &label, text, &new_text),
+        }
         // A corrected name or term: offer it for the vocabulary, so later sentences get it right.
         let vocabulary = self.core.cfg.lock().unwrap().str("whisper", "vocabulary");
         let offer: Vec<String> = vocabulary_candidates(text, &new_text, &vocabulary)
@@ -669,7 +673,13 @@ impl LiveApp {
         let Some(Entry::Removed(line)) = self.entries.get(entry) else { return None };
         if let Entry::Line { time, start, seconds, speaker_id, text } = line.as_ref() {
             let label = self.speakers.get(speaker_id).map(|s| s.name.clone()).unwrap_or_default();
-            self.core.remove_line(time, *start, *seconds, &label, text);
+            match &self.viewing {
+                Some(path) => match crate::writer::remove_line_in(path, time, *start, *seconds, &label, text) {
+                    Ok(()) => log::info!("Line {time} [{label}] removed from {}", crate::file_name(path)),
+                    Err(e) => log::error!("Could not update {}: {e}", path.display()),
+                },
+                None => self.core.remove_line(time, *start, *seconds, &label, text),
+            }
             let time = time.clone();
             self.cards.retain(|c| !(c.time == time && c.label == label));
         }
@@ -701,6 +711,22 @@ impl LiveApp {
             return;
         }
         let (time, start, seconds, text) = (time.clone(), *start, *seconds, text.clone());
+        if let Some(path) = self.viewing.clone() {
+            // A loaded transcript: this line gets the name in its file; voices are not touched.
+            let shown = self.speakers.values().find(|s| s.name.to_lowercase() == name.to_lowercase()).map(|s| s.name.clone());
+            let final_name = shown.unwrap_or_else(|| name.to_string());
+            if let Err(e) = crate::writer::rename_line_in(&path, &time, &old_name, &text, &final_name) {
+                self.status_message(format!("Could not save the change: {e}"));
+                return;
+            }
+            let target = saved_speaker_id(&final_name);
+            self.ensure_speaker(&target, &final_name);
+            if let Some(Entry::Line { speaker_id, .. }) = self.entries.get_mut(entry) {
+                *speaker_id = target;
+            }
+            self.invalidate(entry);
+            return;
+        }
         let (mut target, mut final_name) = self.speaker_for_name(name, "");
         if final_name == old_name {
             return;

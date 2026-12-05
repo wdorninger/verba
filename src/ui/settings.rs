@@ -28,11 +28,16 @@ pub(super) struct SettingsDialog {
     retx_language: String,
     /// Screen choices, listed once when the dialog opens (listing them is slow).
     screens: Vec<(String, String)>,
+    /// Claude tab: the Claude Code program found (checked when the dialog opens and on Search), and what the
+    /// last Search found.
+    claude_exe: Option<PathBuf>,
+    claude_search: Option<String>,
 }
 
 impl SettingsDialog {
     pub(super) fn new(values: Values) -> SettingsDialog {
         let get = |k: &str| values.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let claude_exe = crate::claude::find_claude(Some(std::path::Path::new(&get("claude.exe"))));
         SettingsDialog {
             retx_file: None,
             retx_model: get("whisper.model"),
@@ -44,6 +49,8 @@ impl SettingsDialog {
             confirm_voice: None,
             tab: 0,
             screens: crate::screenshots::monitor_choices(),
+            claude_exe,
+            claude_search: None,
         }
     }
 }
@@ -137,6 +144,11 @@ impl Form<'_> {
 
     /// A file path with a "…" button to pick it (JSON files); empty = none.
     fn json_file(&self, ui: &mut egui::Ui, v: &mut Values, key: &str, text: &str) {
+        self.file(ui, v, key, text, "JSON", &["json"]);
+    }
+
+    /// A file path with a "…" button to choose the file.
+    fn file(&self, ui: &mut egui::Ui, v: &mut Values, key: &str, text: &str, kind: &str, extensions: &[&str]) {
         let tip = tip(key);
         ui.horizontal(|ui| {
             self.label(ui, text, tip);
@@ -145,7 +157,7 @@ impl Form<'_> {
             let mut changed = r.changed();
             if ui.button("…").on_hover_text("Choose the file").clicked() {
                 let start = std::path::Path::new(&path).parent().filter(|d| d.is_dir()).map(PathBuf::from).unwrap_or_else(|| crate::config::root().to_path_buf());
-                if let Some(f) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_directory(start).pick_file() {
+                if let Some(f) = rfd::FileDialog::new().add_filter(kind, extensions).set_directory(start).pick_file() {
                     path = f.to_string_lossy().into_owned();
                     changed = true;
                 }
@@ -173,8 +185,20 @@ impl Form<'_> {
     }
 }
 
-fn claude_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
+const SUMMARY_LANGUAGES: &[(&str, &str)] = &[
+    ("", "Same as the transcript"),
+    ("English", "English"),
+    ("German", "German"),
+    ("French", "French"),
+    ("Spanish", "Spanish"),
+    ("Italian", "Italian"),
+    ("Dutch", "Dutch"),
+    ("Portuguese", "Portuguese"),
+];
+
+fn claude_tab(ui: &mut egui::Ui, f: &Form, d: &mut SettingsDialog) {
     let models = options(MODELS);
+    let v = &mut d.values;
     f.toggle(ui, v, "summary.enabled", "Allow Claude usage (summaries and answers)");
     f.toggle(ui, v, "answers.enabled", "Answer questions automatically");
     f.toggle(ui, v, "answers.web_search", "Allow web search for answers (slower)");
@@ -183,11 +207,62 @@ fn claude_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
     f.choice(ui, v, "answers.model", "Answer model", &models);
     f.choice(ui, v, "answers.sources", "Answer questions from", &[("all", "Everyone"), ("them", "Only others (speakers)"), ("me", "Only me (mic)")]);
     f.number(ui, v, "answers.context_lines", "Context lines per question", 5.0..=50.0, 0, "");
+
+    f.heading(ui, "Summaries");
     f.choice(ui, v, "summary.model", "Summary model", &models);
-    f.heading(ui, "Claude Code configuration");
+    f.choice(ui, v, "summary.language", "Language", SUMMARY_LANGUAGES);
+    f.label(ui, "How the summary should look", tip("summary.instructions"));
+    let mut text = v.get("summary.instructions").and_then(Value::as_str).unwrap_or("").to_string();
+    let r = ui.add(
+        egui::TextEdit::multiline(&mut text)
+            .hint_text("e.g. Start with a one-line TL;DR. List action items as a table with owner and date. Keep it under 200 words.")
+            .desired_rows(3)
+            .desired_width(f32::INFINITY),
+    );
+    if r.on_hover_text(tip("summary.instructions")).changed() {
+        v.insert("summary.instructions".into(), Value::String(text));
+    }
+    f.toggle(ui, v, "summary.markdown", "Save as Markdown (.md)");
+    f.toggle(ui, v, "summary.word", "Save as Word document (.docx)");
+    f.hint(ui, "Saved next to the transcript as <transcript>_summary.md / .docx.");
+
+    f.heading(ui, "Claude Code");
+    match &d.claude_exe {
+        Some(p) => f.hint(ui, &format!("Found: {}", p.display())),
+        None => {
+            ui.label(RichText::new("Claude Code not found: install it, then Search.").size(11.0).color(f.p.error));
+        }
+    }
+    f.file(ui, v, "claude.exe", "Program", "Program", &["exe", "cmd", "bat"]);
     f.json_file(ui, v, "claude.settings", "Settings file");
     f.json_file(ui, v, "claude.mcp_config", "MCP servers");
-    f.hint(ui, "Used by every summary and answer from the next one on. Without them Claude has no connections.");
+    ui.horizontal(|ui| {
+        let search = ui
+            .button("Search for Claude")
+            .on_hover_text("Look for Claude Code and its MCP servers in the usual places and fill in the fields that are still empty");
+        if search.clicked() {
+            let found = crate::claude::search(&crate::claude::Places::from_env());
+            let get = |v: &Values, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let fill = crate::claude::fill_empty(&found, &get(v, "claude.exe"), &get(v, "claude.mcp_config"), crate::config::root());
+            let filled = fill.len();
+            for (key, value) in fill {
+                v.insert(format!("claude.{key}"), Value::String(value));
+            }
+            let mut line = crate::claude::describe(&found);
+            if let Some(us) = &found.user_settings {
+                line.push_str(&format!(". Your settings ({}) are used automatically", us.display()));
+            }
+            if filled == 0 && (found.exe.is_some() || found.servers.is_some()) {
+                line.push_str(". Fields already set were kept (empty them to take what was found)");
+            }
+            d.claude_exe = crate::claude::find_claude(Some(std::path::Path::new(&get(v, "claude.exe"))));
+            d.claude_search = Some(line);
+        }
+    });
+    if let Some(line) = &d.claude_search {
+        f.hint(ui, line);
+    }
+    f.hint(ui, "Used by every summary and answer from the next one on. Without MCP servers Claude has no connections.");
 }
 
 fn transcription_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
@@ -478,7 +553,7 @@ impl LiveApp {
                 .min_scrolled_height(SETTINGS_TAB_HEIGHT)
                 .auto_shrink([false, false])
                 .show(ui, |ui| match tab {
-                    0 => claude_tab(ui, &f, &mut d.values),
+                    0 => claude_tab(ui, &f, d),
                     1 => transcription_tab(ui, &f, &mut d.values),
                     2 => audio_tab(ui, &f, d, &status, &mut actions),
                     3 => voices_tab(ui, &f, d, &status, &mut actions),

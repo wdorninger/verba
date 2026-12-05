@@ -187,7 +187,7 @@ impl LiveApp {
     }
 
     /// Shows a tagged paragraph: in the window if its transcript is shown, else the transcript is loaded
-    /// (read-only); while recording, another transcript can't be loaded, so its file is opened instead.
+    /// ; while recording, another transcript can't be loaded, so its file is opened instead.
     fn jump_to(&mut self, ctx: &egui::Context, hit: crate::tags::Hit) {
         let shown = self.shown_transcript();
         if shown != hit.transcript {

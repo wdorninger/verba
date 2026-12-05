@@ -22,6 +22,11 @@ pub(super) fn tip(key: &str) -> &'static str {
         "summary.model" => "Claude model for summaries. Sonnet is a good balance; Opus writes the best summaries \
             of long calls but takes longer; Haiku is quickest.",
 
+        "summary.language" => "Language Claude writes summaries in. \"Same as the transcript\" uses the language most of the call was in; choose one to always get summaries in that language.",
+        "summary.instructions" => "Your own instructions for how summaries should look, added to Verba's prompt: sections, length, tone, a table for action items, a TL;DR line, names of your team, … Where they ask for another format than Verba's (Summary, Decisions, Action items, Open questions), yours win.",
+        "summary.markdown" => "Save each summary as <transcript>_summary.md next to the transcript (Markdown: opens in any text editor, Obsidian, VS Code).",
+        "summary.word" => "Also save each summary as <transcript>_summary.docx (Word), with headings, bullets and tables, to send or edit in Word.",
+        "claude.exe" => "The Claude Code program (claude.exe) Verba runs for summaries and answers. Empty = look on PATH and in the usual install folders (native installer, npm, WinGet). Search fills it in.",
         "claude.settings" => "A Claude Code settings file (JSON) used for Verba's Claude calls, e.g. a project's \
             .claude\\settings.local.json: permissions (which tools and connections may be used without asking), \
             environment variables (e.g. a model provider or proxy), hooks. Empty = only your normal Claude settings.",

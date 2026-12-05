@@ -171,7 +171,7 @@ pub struct LiveApp {
     tag_browser: Option<TagBrowser>,
     /// The live transcript the tags were read for (a new transcript reloads them).
     tags_generation: u64,
-    /// A previous transcript shown read-only (⋯ → Load transcript); recording leaves it.
+    /// A previous transcript shown (⋯ → Load transcript); corrections go to its file; recording leaves it.
     viewing: Option<PathBuf>,
 }
 
@@ -449,7 +449,7 @@ impl eframe::App for LiveApp {
             self.exclusion_checked = std::time::Instant::now();
             crate::screenshots::exclude_own_windows(self.core.cfg.lock().unwrap().bool("screenshots", "hide_window"));
             self.has_audio = match &self.viewing {
-                Some(t) => t.with_extension("mp3").exists(),
+                Some(t) => crate::playback::audio_for(t).is_some(),
                 None => self.core.writer.audio_path().is_some(),
             };
         }

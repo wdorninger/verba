@@ -72,6 +72,11 @@ pub const SETTING_KEYS: &[&str] = &[
     "summary.enabled",
     "summary.model",
     "summary.auto_after_call",
+    "summary.language",
+    "summary.instructions",
+    "summary.markdown",
+    "summary.word",
+    "claude.exe",
     "claude.settings",
     "claude.mcp_config",
     "answers.enabled",
@@ -538,12 +543,12 @@ impl Core {
     }
 
     pub fn summarize(self: &Arc<Self>, path: Option<PathBuf>, wait_for_backlog: bool) {
-        let (model, setup) = {
+        let (model, setup, options) = {
             let c = self.cfg.lock().unwrap();
             if !c.bool("summary", "enabled") {
                 return;
             }
-            (c.str("summary", "model"), crate::claude::ClaudeSetup::from_config(&c))
+            (c.str("summary", "model"), crate::claude::ClaudeSetup::from_config(&c), crate::claude::SummaryOptions::from_config(&c))
         };
         let path = path.unwrap_or_else(|| self.writer.path());
         self.ui.send(UiEvent::Summarizing(true));
@@ -559,12 +564,8 @@ impl Core {
                     }
                 }
                 let name = crate::file_name(&path);
-                let event = match crate::claude::summarize(&path, &model, &setup) {
-                    Ok(out) => UiEvent::Summary {
-                        title: format!("Summary – {name}"),
-                        text: std::fs::read_to_string(&out).unwrap_or_default(),
-                        path: Some(out),
-                    },
+                let event = match crate::claude::summarize(&path, &model, &setup, &options) {
+                    Ok(s) => UiEvent::Summary { title: format!("Summary – {name}"), text: s.text, path: s.files.into_iter().next() },
                     Err(e) => {
                         log::error!("Summary failed: {e:#}");
                         UiEvent::Summary { title: "Summary failed".into(), text: format!("{e:#}"), path: None }

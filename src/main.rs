@@ -14,6 +14,7 @@ mod hotkeys;
 mod logger;
 mod markdown;
 mod models;
+mod docx;
 mod obsidian;
 mod tags;
 mod openvino;
@@ -224,7 +225,8 @@ fn main() {
     }
     std::panic::set_hook(Box::new(|info| log::error!("Fatal error: {info}")));
 
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    let claude_found = claude::first_search(&mut cfg);
     let show_on_start = cfg.bool("ui", "show_window_on_start");
     let sources = Core::capture_sources(&cfg);
     let (capture, capture_commands) = capture::channel();
@@ -232,6 +234,9 @@ fn main() {
     let (core, ui_events) = Core::new(cfg, capture.clone(), chunk_rx.clone());
     let core = Arc::new(core);
     core.start_obsidian_mirror();
+    if let Some(line) = claude_found {
+        core.ui.send(app::UiEvent::Note(line));
+    }
 
     // Threads joined on shutdown, in this order, each with how long it may take to finish.
     let mut senders = HashMap::new();

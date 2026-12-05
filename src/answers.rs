@@ -223,7 +223,7 @@ impl Answerer {
         }
         let started = Instant::now();
         let tools: &[&str] = if web { &["WebSearch"] } else { &[] };
-        match run_claude(&prompt, SYSTEM_PROMPT, &model, if web { WEB_TIMEOUT } else { TIMEOUT }, core.writer.directory(), tools, &setup)
+        match run_claude(&prompt, SYSTEM_PROMPT, &model, if web { WEB_TIMEOUT } else { TIMEOUT }, &crate::claude::work_dir(), tools, &setup)
         {
             Err(e) => {
                 log::warn!("Answer failed: {e:#}");

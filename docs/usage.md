@@ -38,8 +38,10 @@ finished transcript, not the new one. The tray menu has the same *Start / Pause 
 hover it for the earlier ones) and, on the right, the final transcript being made and how many are queued.
 Messages no longer take space in the transcript.
 
-**Listening to a paragraph**: with *Save audio* on, hovering a paragraph shows **▶** next to its time; click it
-(or the time) to hear that part of the recording, **⏹** stops. Clicking another paragraph's ▶ switches to it.
+**Listening from a paragraph**: with *Save audio* on, hovering a paragraph shows **▶** next to its time; click it
+(or the time) to play the recording from that paragraph on. It keeps playing until you stop it: **⏹** on the
+paragraph, or *⏹ Stop* in the status bar. Clicking another paragraph's ▶ jumps there. Quiet recordings are
+played louder. Final transcripts play their call's recording too.
 
 The engine badge is green for **GPU · OpenVINO** and orange for **CPU · whisper.cpp**. If the GPU engine could
 not start, the badge says *fallback*; hover over it to see why.
@@ -64,8 +66,9 @@ Light and dark mode follow Windows unless `[ui] theme` is set.
 
 ⋯ menu → *Load transcript…* (when not recording) shows a saved transcript in the window as it looked
 during the call: the paragraphs in order with the speakers' names and colours, notes and bookmarks, screenshots
-as thumbnails (click to open) and Claude's answers in the side panel. It is read-only; with a saved recording,
-clicking a line's time plays it. Pressing ● (or a call starting) returns to a new, empty transcript.
+as thumbnails (click to open) and Claude's answers in the side panel. You can correct it like the live
+transcript (edit a paragraph's text, rename a speaker for one paragraph or all lines, redact, tag); changes are
+saved to that file, and voices are not changed. With a saved recording, clicking a line's time plays from there. Pressing ● (or a call starting) returns to a new, empty transcript.
 
 ## Saving the audio and transcribing it again
 
@@ -112,7 +115,7 @@ live transcript and in a loaded one.
 
 - **Find**: the **tag** button in the toolbar opens the tag browser: every tag with how many paragraphs have it;
   choose one to list those paragraphs in all transcripts (newest first), and click one to show it (the
-  transcript is loaded read-only; while recording, its file is opened instead). Clicking a chip does the same
+  transcript is loaded; while recording, its file is opened instead). Clicking a chip does the same
   for that tag. In the search box, `#tag` jumps between the paragraphs of the window that have that tag.
 - **Files**: `<transcript>.tags` next to the transcript (`HH:MM:SS<TAB>tag` per line, the paragraph's time);
   the tags used so far are remembered in `tags.json` in the app folder.
@@ -180,9 +183,9 @@ person are merged automatically (earlier lines in the window and the file are re
 - **Vocabulary from corrections**: when an edit brings in a name or term (a capitalised word in mid-sentence,
   or one with a digit or inner capital, such as *SAP*, *Q3*, *iPhone*), a bar offers to add it to the
   vocabulary, so Whisper spells it right from the next sentence on. *Not now* doesn't ask again this session.
-- **Hear a moment**: with *Save audio* on, click a line's time to hear it from the recording (from just before
-  to just after the line); click again to stop. The speaker capture ignores the playback, so it isn't
-  transcribed again. The last few seconds of a running recording may not be playable yet.
+- **Listen**: with *Save audio* on, click a line's time (or ▶) to play the recording from just before that line
+  on, until you stop it (click again, or *⏹ Stop* in the status bar). The speaker capture ignores the playback,
+  so it isn't transcribed again. Playback ends where a running recording has got to.
 - **Remove (redact)**: right-click a paragraph → *Remove (redact)* → confirm. For 10 seconds the paragraph shows
   as *Paragraph removed · Undo*; then (or as soon as you ask Claude, summarize, start a new transcript or quit)
   it is removed from the window, the transcript file and Claude's context, together with Claude's questions and

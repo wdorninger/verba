@@ -112,8 +112,10 @@ Performance options to try (Settings → *Performance*). All off is the normal b
 
 ### `[summary]`, `[answers]` and `[claude]`
 
-See [Summaries and answers](summaries.md#settings). `[claude] settings` and `mcp_config` point Verba's Claude
-calls at a Claude Code settings file and MCP servers (connections).
+See [Summaries and answers](summaries.md#settings). `[summary]` also sets the language, your own instructions
+and whether summaries are saved as Markdown and/or Word. `[claude] exe`, `settings` and `mcp_config` point
+Verba's Claude calls at the Claude Code program, a settings file and MCP servers (connections); Verba fills in
+the program and the servers at its first start if it finds them.
 
 ### `[screenshots]`
 

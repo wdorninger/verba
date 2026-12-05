@@ -250,50 +250,26 @@ impl TranscriptWriter {
     /// Updates lines already written in this session after a speaker was named (transcript and answers file).
     pub fn rename(&self, old_label: &str, new_label: &str) -> std::io::Result<()> {
         let s = self.inner.lock().unwrap(); // no folder rename in between
-        let path = self.path_of(&s);
-        let (old, new) = (format!("] [{old_label}] "), format!("] [{new_label}] "));
-        rewrite(&path, |text| text.replace(&old, &new))?;
-        rewrite(&answers_path(&path), |text| text.replace(&old, &new))
+        rename_in(&self.path_of(&s), old_label, new_label)
     }
 
     /// Gives one line already written to another name (the last matching line), and questions asked about it
     /// in the answers file.
     pub fn rename_line(&self, time: &str, old_label: &str, text: &str, new_label: &str) -> std::io::Result<()> {
         let s = self.inner.lock().unwrap();
-        let path = self.path_of(&s);
-        replace_line(&path, &format!("[{time}] [{old_label}] {text}"), Some(&format!("[{time}] [{new_label}] {text}")))?;
-        let (old, new) = (format!("## [{time}] [{old_label}] "), format!("## [{time}] [{new_label}] "));
-        rewrite(&answers_path(&path), |text| text.replace(&old, &new))
+        rename_line_in(&self.path_of(&s), time, old_label, text, new_label)
     }
 
     /// A line edited in the window: its text in the transcript file follows (the last matching line).
     pub fn edit_line(&self, time: &str, label: &str, old_text: &str, new_text: &str) -> std::io::Result<()> {
         let s = self.inner.lock().unwrap();
-        replace_line(&self.path_of(&s), &format!("[{time}] [{label}] {old_text}"), Some(&format!("[{time}] [{label}] {new_text}")))
+        edit_line_in(&self.path_of(&s), time, label, old_text, new_text)
     }
 
-    /// Redacts a line: removes it from the transcript file, and Claude's questions and answers about it
-    /// (entries headed with the same time and speaker) from the answers file. The removal is noted in the
-    /// `.edits` file (time and length, no text) for the final transcript.
+    /// Redacts a line (see `remove_line_in`).
     pub fn remove_line(&self, time: &str, start: chrono::NaiveTime, seconds: f32, label: &str, text: &str) -> std::io::Result<()> {
         let s = self.inner.lock().unwrap();
-        let path = self.path_of(&s);
-        replace_line(&path, &format!("[{time}] [{label}] {text}"), None)?;
-        append_edit(&path, &Edit::Remove { time: start.format("%H:%M:%S%.3f").to_string(), seconds })?;
-        let prefix = format!("## [{time}] [{label}] ");
-        rewrite(&answers_path(&path), |text| {
-            let mut skipping = false;
-            let mut out = String::with_capacity(text.len());
-            for line in text.split_inclusive('\n') {
-                if line.starts_with("## ") || line.starts_with("# ") {
-                    skipping = line.starts_with(&prefix);
-                }
-                if !skipping {
-                    out.push_str(line);
-                }
-            }
-            out
-        })
+        remove_line_in(&self.path_of(&s), time, start, seconds, label, text)
     }
 
     /// Notes an edit in `<transcript>.edits` (read by the final transcript).
@@ -388,6 +364,48 @@ pub enum Edit {
 }
 
 /// Appends an edit to `<transcript>.edits` (JSON lines), if the transcript exists.
+/// Every line of one speaker gets another name, in a transcript file and its answers file.
+pub fn rename_in(path: &std::path::Path, old_label: &str, new_label: &str) -> std::io::Result<()> {
+    let (old, new) = (format!("] [{old_label}] "), format!("] [{new_label}] "));
+    rewrite(path, |text| text.replace(&old, &new))?;
+    rewrite(&answers_path(path), |text| text.replace(&old, &new))
+}
+
+/// One line of a transcript file gets another name (the last matching line), and questions about it in the
+/// answers file.
+pub fn rename_line_in(path: &std::path::Path, time: &str, old_label: &str, text: &str, new_label: &str) -> std::io::Result<()> {
+    replace_line(path, &format!("[{time}] [{old_label}] {text}"), Some(&format!("[{time}] [{new_label}] {text}")))?;
+    let (old, new) = (format!("## [{time}] [{old_label}] "), format!("## [{time}] [{new_label}] "));
+    rewrite(&answers_path(path), |text| text.replace(&old, &new))
+}
+
+/// A line's new text in a transcript file (the last matching line).
+pub fn edit_line_in(path: &std::path::Path, time: &str, label: &str, old_text: &str, new_text: &str) -> std::io::Result<()> {
+    replace_line(path, &format!("[{time}] [{label}] {old_text}"), Some(&format!("[{time}] [{label}] {new_text}")))
+}
+
+/// Redacts a line: removes it from the transcript file, and Claude's questions and answers about it (entries
+/// headed with the same time and speaker) from the answers file. The removal is noted in the `.edits` file
+/// (time and length, no text) for the final transcript.
+pub fn remove_line_in(path: &std::path::Path, time: &str, start: chrono::NaiveTime, seconds: f32, label: &str, text: &str) -> std::io::Result<()> {
+    replace_line(path, &format!("[{time}] [{label}] {text}"), None)?;
+    append_edit(path, &Edit::Remove { time: start.format("%H:%M:%S%.3f").to_string(), seconds })?;
+    let prefix = format!("## [{time}] [{label}] ");
+    rewrite(&answers_path(path), |text| {
+        let mut skipping = false;
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("## ") || line.starts_with("# ") {
+                skipping = line.starts_with(&prefix);
+            }
+            if !skipping {
+                out.push_str(line);
+            }
+        }
+        out
+    })
+}
+
 fn append_edit(transcript: &std::path::Path, edit: &Edit) -> std::io::Result<()> {
     if !transcript.exists() {
         return Ok(());
@@ -673,4 +691,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn a_loaded_transcript_is_corrected_in_its_file() {
+        let dir = std::env::temp_dir().join(format!("verba-loaded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x_final.txt");
+        std::fs::write(&path, "# Final\n[10:00:01] [Speaker 1] Helo.\n[10:00:05] [Speaker 2] Yes.\n[10:00:09] [Speaker 1] Bye.\n").unwrap();
+        edit_line_in(&path, "10:00:01", "Speaker 1", "Helo.", "Hello.").unwrap();
+        rename_line_in(&path, "10:00:05", "Speaker 2", "Yes.", "Hanna").unwrap();
+        rename_in(&path, "Speaker 1", "Tom").unwrap();
+        let t = chrono::NaiveTime::from_hms_opt(10, 0, 9).unwrap();
+        remove_line_in(&path, "10:00:09", t, 2.0, "Tom", "Bye.").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Final\n[10:00:01] [Tom] Hello.\n[10:00:05] [Hanna] Yes.\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
