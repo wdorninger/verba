@@ -10,6 +10,19 @@ const LABEL_W: f32 = 170.0;
 const SETTINGS_TAB_HEIGHT: f32 = 340.0;
 const ENGINES: &[(&str, &str)] = &[("gpu", "Intel GPU (OpenVINO)"), ("cpu", "CPU (whisper.cpp)")];
 
+/// Voice models (sherpa-onnx release files), all calibrated to the same threshold scale (`speakers::calibration`).
+const VOICE_MODELS: &[(&str, &str)] = &[
+    ("wespeaker_en_voxceleb_resnet34_LM.onnx", "WeSpeaker ResNet34-LM (default)"),
+    ("nemo_en_titanet_small.onnx", "NeMo TitaNet small"),
+    ("nemo_en_titanet_large.onnx", "NeMo TitaNet large"),
+    ("3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", "3D-Speaker CAM++ (zh/en, advanced)"),
+    ("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx", "3D-Speaker CAM++ (en)"),
+    ("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx", "3D-Speaker ERes2Net (en)"),
+    ("3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx", "3D-Speaker ERes2NetV2 (zh)"),
+    ("wespeaker_en_voxceleb_CAM++_LM.onnx", "WeSpeaker CAM++-LM"),
+    ("wespeaker_en_voxceleb_resnet152_LM.onnx", "WeSpeaker ResNet152-LM"),
+];
+
 type Values = BTreeMap<String, Value>;
 
 /// Settings dialog values, keyed like config.toml ("section.key").
@@ -484,6 +497,8 @@ fn performance_tab(ui: &mut egui::Ui, f: &Form, v: &mut Values) {
         let list: &[&str] = if mic { &["them", "me"] } else { &["them"] };
         v.insert("speakers.sources".into(), Value::Array(list.iter().map(|s| Value::String((*s).into())).collect()));
     }
+    f.choice(ui, v, "speakers.model", "Voice model", VOICE_MODELS);
+    f.hint(ui, "The match threshold means the same with every model. Changing the model sets your named voices aside (they come back if you switch back): name people again. Applies after a restart; the first use downloads the model.");
     f.number(ui, v, "speakers.threads", "Voiceprint threads", 1.0..=8.0, 0, "");
 
     f.heading(ui, "Final transcript");

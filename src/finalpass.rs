@@ -172,7 +172,7 @@ fn named_scores<'a>(emb: &'a [f32], named: &'a [NamedVoice], source: Source, thr
         .iter()
         .enumerate()
         .filter(move |(_, n)| n.source.is_none_or(|s| s == source))
-        .map(move |(i, n)| (i, n.voiceprint.iter().zip(emb).map(|(x, y)| x * y).sum::<f32>()))
+        .map(move |(i, n)| (i, crate::speakers::calibration::similarity(&n.voiceprint, emb)))
         .filter(move |(_, score)| *score >= threshold - NAMED_MARGIN)
 }
 

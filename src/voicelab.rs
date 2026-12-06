@@ -314,6 +314,23 @@ pub fn evaluate(data: &[Labeled], calls: usize, method: Method) -> Outcome {
     }
 }
 
+/// Live-matching scores of voiceprints as they are, over all calls: (same person, different people).
+pub fn live_scores(data: &[Labeled], calls: usize) -> (Vec<f32>, Vec<f32>) {
+    let (mut same, mut other) = (Vec::new(), Vec::new());
+    for c in 0..calls {
+        let test: Vec<&Labeled> = data.iter().filter(|l| l.call == c).collect();
+        if test.len() < 2 {
+            continue;
+        }
+        let train: Vec<&Labeled> = data.iter().filter(|l| l.call != c).collect();
+        let t = fit(&train, Method::Raw);
+        let [_, (s, o)] = pair_scores(&test, Method::Raw, &t, &[]);
+        same.extend(s);
+        other.extend(o);
+    }
+    (same, other)
+}
+
 /// The methods compared by `--voices … --lab`.
 pub fn methods() -> Vec<Method> {
     vec![

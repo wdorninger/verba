@@ -97,6 +97,7 @@ pub const SETTING_KEYS: &[&str] = &[
     "speakers.enabled",
     "speakers.sources",
     "speakers.threads",
+    "speakers.model",
     "experimental.int8_models",
     "experimental.parallel_diarization",
     "experimental.background_voices",

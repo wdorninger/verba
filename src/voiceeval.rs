@@ -328,6 +328,9 @@ pub fn run(args: &[String], _first: &str) -> Result<()> {
     println!("reference: {}", ref_models.join(" + "));
     let mut recordings = paths.iter().map(|p| load(&cfg, p, speech, &ref_models)).collect::<Result<Vec<_>>>()?;
 
+    if args.iter().any(|a| a == "--calibrate") {
+        return calibrate(&cfg, args, &mut recordings);
+    }
     let model = arg(args, "--model").map(str::to_string).unwrap_or_else(|| cfg.str("speakers", "model"));
     let model = if model.trim().is_empty() { crate::speakers::DEFAULT_MODEL.to_string() } else { model };
     println!("voice model under test: {model}");
@@ -413,6 +416,65 @@ pub fn run(args: &[String], _first: &str) -> Result<()> {
         save_prints(&r.prints_base, &model, &r.prints);
     }
     report_speed(&timing.get());
+    Ok(())
+}
+
+/// `--calibrate --model A,B,…`: how each model's scores line up with the first model's (the scale the threshold
+/// on screen is set in). Scores are those of live matching: sentences of a call's second half against each voice's
+/// average of its first half. The map `first ≈ a + b · model` puts the medians of "same person" and "different
+/// people" on top of each other; then error rates at a few thresholds show whether the map holds in between.
+fn calibrate(cfg: &Config, args: &[String], recordings: &mut [Recording]) -> Result<()> {
+    let models: Vec<String> = arg(args, "--model").unwrap_or(crate::speakers::DEFAULT_MODEL).split(',').map(|m| m.trim().to_string()).collect();
+    let min_seconds = cfg.f64("speakers", "min_seconds");
+    let mut scored: Vec<(String, Vec<f32>, Vec<f32>)> = Vec::new();
+    for model in &models {
+        let embedder = std::cell::OnceCell::new();
+        let mut data = Vec::new();
+        for (n, r) in recordings.iter_mut().enumerate() {
+            r.prints = load_prints(&r.prints_base, model);
+            let (audio, prints) = (&r.audio, &mut r.prints);
+            let mut embed = |a: usize, b: usize| {
+                prints
+                    .entry((a, b))
+                    .or_insert_with(|| {
+                        let e = embedder.get_or_init(|| Embedder::load(model, cfg.i64("speakers", "threads") as i32).expect("voice model"));
+                        (b - a >= RATE / 2).then(|| e.embed(&audio[a..b]).ok()).flatten()
+                    })
+                    .clone()
+            };
+            for (voice, print) in long_prints(&r.cache, &r.reference, min_seconds, &mut embed) {
+                data.push(crate::voicelab::Labeled { call: n, voice, print });
+            }
+            save_prints(&r.prints_base, model, &r.prints);
+        }
+        let (same, other) = crate::voicelab::live_scores(&data, recordings.len());
+        scored.push((model.clone(), same, other));
+    }
+    let median = |v: &[f32]| {
+        let mut v = v.to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.get(v.len() / 2).copied().unwrap_or(f32::NAN)
+    };
+    let rates = |same: &[f32], other: &[f32], t: f32| {
+        let miss = same.iter().filter(|&&s| s < t).count() as f64 / same.len().max(1) as f64;
+        let fa = other.iter().filter(|&&s| s >= t).count() as f64 / other.len().max(1) as f64;
+        (miss * 100.0, fa * 100.0)
+    };
+    let (ref_same, ref_other) = (median(&scored[0].1), median(&scored[0].2));
+    println!("{:<52} {:>6} {:>6} {:>7} {:>7}   at 0.80 / 0.84 / 0.88 on screen: missed % · wrongly same %", "model", "same", "other", "a", "b");
+    for (model, same, other) in &scored {
+        let (ms, mo) = (median(same), median(other));
+        let b = (ref_same - ref_other) / (ms - mo);
+        let a = ref_same - b * ms;
+        let cells: Vec<String> = [0.80f32, 0.84, 0.88]
+            .iter()
+            .map(|&t| {
+                let (miss, fa) = rates(same, other, (t - a) / b);
+                format!("{miss:4.1} · {fa:4.1}")
+            })
+            .collect();
+        println!("{model:<52} {ms:6.3} {mo:6.3} {a:7.3} {b:7.3}   {}   (n {} / {})", cells.join("  "), same.len(), other.len());
+    }
     Ok(())
 }
 

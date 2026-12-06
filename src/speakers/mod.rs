@@ -1,6 +1,7 @@
 //! Tells call participants apart by voice and remembers the ones the user has named. The decision rules are in
 //! `matching`; this module adds the voice model, the shared state and `speakers.json`.
 
+pub mod calibration;
 mod matching;
 
 use std::path::PathBuf;
@@ -46,6 +47,7 @@ impl Embedder {
             ..Default::default()
         };
         let extractor = SpeakerEmbeddingExtractor::create(&config).context("could not load the voice model")?;
+        calibration::activate(if model.trim().is_empty() { DEFAULT_MODEL } else { model });
         Ok(Embedder { extractor })
     }
 

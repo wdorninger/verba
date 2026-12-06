@@ -42,10 +42,6 @@ pub fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     v
 }
 
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
 fn weighted(a: &[f32], wa: u32, b: &[f32], wb: u32) -> Vec<f32> {
     normalize(a.iter().zip(b).map(|(x, y)| x * wa as f32 + y * wb as f32).collect())
 }
@@ -75,7 +71,7 @@ impl Speaker {
 
     /// How alike a voiceprint is to this voice.
     pub fn score(&self, emb: &[f32]) -> f32 {
-        dot(emb, &self.centroid)
+        super::calibration::similarity(emb, &self.centroid)
     }
 
     /// Learns from a clear sentence (`weight` 1), or one the user confirmed (more).
@@ -228,7 +224,7 @@ impl Voices {
                 .iter()
                 .enumerate()
                 .filter(|(j, sp)| *j != i && sp.source == me.source && !(sp.named && me.named))
-                .map(|(j, sp)| (j, dot(&me.centroid, &sp.centroid), sp.named || me.named))
+                .map(|(j, sp)| (j, super::calibration::similarity(&me.centroid, &sp.centroid), sp.named || me.named))
                 .filter(|(_, s, named)| *s >= if *named { threshold } else { threshold + UNNAMED_MERGE_EXTRA })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
             let Some((j, s, _)) = other else { return i };

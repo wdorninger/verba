@@ -67,7 +67,8 @@ pub(super) fn tip(key: &str) -> &'static str {
         "speakers.threshold" => "How alike a sentence must sound to a known voice to get its name. \
             Higher: different people are mixed up less, but one person is split into several voices more often \
             (fix by giving both the same name). Lower: fewer splits, but new people may get a known name. \
-            On call audio different people typically score 0.67–0.78, the same person 0.84–0.95. Applies at once.",
+            On call audio different people typically score 0.67–0.78, the same person 0.84–0.95. The same scale             applies to every voice model (each is calibrated to it). Applies at once.",
+        "speakers.model" => "The model that turns speech into voiceprints. All are calibrated to the same match             threshold. Measured on 12 real calls, TitaNet and 3D-Speaker models told people apart better than the             WeSpeaker ones. Changing it sets named voices aside (they come back with that model): name people             again. Applies after a restart; the first use downloads the model (25–100 MB).",
 
         // Screenshots
         "screenshots.monitor" => "Which screen a screenshot captures: the primary one, all screens as one image, \
